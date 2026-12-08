@@ -331,6 +331,23 @@ def probe_rrule_satisfiable(rrule_value: str, dtstart: date) -> bool:
     return False
 
 
+def unsatisfiable_rules(rules: Iterable[str], dtstart: date) -> Iterator[str]:
+    """Yield those of ``rules`` that never match (see
+    ``probe_rrule_satisfiable``). The probes are plain Python, so they stop
+    after ``RRULE_SCAN_SECONDS`` of CPU time; the rules left unprobed are
+    bounded by the scan budget instead. The first rule is always probed."""
+    until = _thread_time() + RRULE_SCAN_SECONDS
+    for rule in rules:
+        try:
+            satisfiable = probe_rrule_satisfiable(rule, dtstart)
+        except (ValueError, IndexError):
+            satisfiable = True  # malformed: left to vobject, which reports it
+        if not satisfiable:
+            yield rule
+        if _thread_time() > until:
+            return
+
+
 def comp_match(item: "item.Item", filter_: ET.Element, level: int = 0,
                max_occurrences: int = 0) -> bool:
     """Check whether the ``item`` matches the comp ``filter_``.

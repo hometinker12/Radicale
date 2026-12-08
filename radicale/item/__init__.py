@@ -279,6 +279,15 @@ def check_and_sanitize_items(
                                      component.rrule.value, component.name, component_uid)
                         raise ValueError("Recurrence rule in %s in object %r has no occurrences"
                                          % (component.name, component_uid))
+                    # vobject merges every RRULE and EXRULE line into one set, and dateutil scans each of them
+                    _unsatisfiable = next(radicale_filter.unsatisfiable_rules(
+                        [line.value for line in component.contents.get("rrule", [])[1:] + component.contents.get("exrule", [])],
+                        _dtstart_probe), None)
+                    if _unsatisfiable is not None:
+                        logger.error("Recurrence rule %r in %s in object %r REJECTED, rule never matches (unsatisfiable date-level parts)",
+                                     _unsatisfiable, component.name, component_uid)
+                        raise ValueError("Recurrence rule line in %s in object %r never matches"
+                                         % (component.name, component_uid))
                 # early check of maximum of COUNT to avoid DoS (workaround)
                 if hasattr(rrule, "_count") and rrule._count is not None:
                     if logger.isEnabledFor(logging.DEBUG):

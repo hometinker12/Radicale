@@ -146,6 +146,40 @@ def test_put_of_unsatisfiable_rrule_is_rejected():
         check_and_sanitize_items([text], max_vevent_rrule_occurrence=50000, tag="VCALENDAR")
 
 
+@pytest.mark.parametrize("lines", [
+    # A second RRULE line that never matches, which dateutil scans to the
+    # year 9999 within the scan budget.
+    "RRULE:FREQ=WEEKLY;COUNT=3\r\nRRULE:FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=30;COUNT=1\r\n",
+    # An EXRULE that never matches excludes nothing, but dateutil scans it.
+    "RRULE:FREQ=WEEKLY;COUNT=3\r\nEXRULE:FREQ=DAILY;BYMONTH=2;BYMONTHDAY=31\r\n",
+])
+def test_put_of_unsatisfiable_later_line_is_rejected(lines, caplog):
+    text = vobject.readOne(_ics(
+        "BEGIN:VEVENT\r\nUID:lines@example.com\r\n"
+        "DTSTAMP:20250101T000000Z\r\nDTSTART:20250101T100000Z\r\n"
+        "DURATION:PT1H\r\n" + lines +
+        "END:VEVENT\r\n"))
+    caplog.set_level(logging.ERROR, logger="radicale")
+    with pytest.raises(ValueError, match="'lines@example.com' never matches"):
+        check_and_sanitize_items([text], max_vevent_rrule_occurrence=50000, tag="VCALENDAR")
+    # The log names the line that never matches.
+    assert repr(lines.split("\r\n")[1].split(":", 1)[1]) in caplog.text
+
+
+@pytest.mark.parametrize("line", [
+    "RRULE:FREQ=YEARLY;BYWEEKNO=1;WKST=",
+    "EXRULE:FREQ=YEARLY;BYMONTH=x",
+])
+def test_put_of_malformed_later_line_is_left_to_vobject(line):
+    text = vobject.readOne(_ics(
+        "BEGIN:VEVENT\r\nUID:malformed@example.com\r\n"
+        "DTSTAMP:20250101T000000Z\r\nDTSTART:20250101T100000Z\r\n"
+        "DURATION:PT1H\r\nRRULE:FREQ=WEEKLY;COUNT=3\r\n" + line + "\r\n"
+        "END:VEVENT\r\n"))
+    with pytest.raises(ValueError, match="Invalid recurrence rules"):
+        check_and_sanitize_items([text], max_vevent_rrule_occurrence=50000, tag="VCALENDAR")
+
+
 def test_put_of_satisfiable_rrule_still_passes():
     text = vobject.readOne(_ics(
         "BEGIN:VEVENT\r\nUID:daily@example.com\r\n"
@@ -412,6 +446,24 @@ def test_scan_limited_charges_the_build_and_refills_per_occurrence(fake_clock):
     with pytest.raises(radicale_filter.RruleScanLimit):
         list(radicale_filter.scan_limited(lambda: expand([0.3, 0.3])))
     assert len(list(radicale_filter.scan_limited(lambda: expand([0.3, 0.2005])))) == 2
+
+
+def test_unsatisfiable_rules_stops_probing_after_the_budget(fake_clock, monkeypatch):
+    probed = []
+
+    def probe(rule, dtstart):
+        probed.append(rule)
+        fake_clock[0] += 1.5
+        return not rule.startswith("never")
+    monkeypatch.setattr(radicale_filter, "probe_rrule_satisfiable", probe)
+    start = datetime.date(2025, 1, 1)
+    # Lazy: PUT takes only the first rule that never matches.
+    assert next(radicale_filter.unsatisfiable_rules(["never1", "a", "never2"], start)) == "never1"
+    assert probed == ["never1"]
+    # The probes stop once they used up the 2 s budget (after the second).
+    probed.clear()
+    assert list(radicale_filter.unsatisfiable_rules(["a", "never1", "never2"], start)) == ["never1"]
+    assert probed == ["a", "never1"]
 
 
 def test_scan_limited_keeps_an_outer_limit(fake_clock):
