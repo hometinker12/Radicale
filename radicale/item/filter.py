@@ -163,9 +163,18 @@ def _rrule_date_matches(day: date, parts: dict) -> bool:
     if "BYWEEKNO" in parts:
         # ISO week numbers assume WKST=MO; skip the probe for other WKST
         # (the occurrence cap remains the guard there).
-        if (parts.get("WKST", ["MO"])[0].upper() == "MO"
-                and day.isocalendar()[1] not in _rrule_ints(parts["BYWEEKNO"])):
-            return False
+        if parts.get("WKST", ["MO"])[0].upper() == "MO":
+            # A negative week counts back from the last week of the day's
+            # ISO year (December 28 is always in it). dateutil does not
+            # expand a negative week into the December days of the next
+            # year's week 1, so this may accept a rule dateutil never
+            # expands, but it never rejects one that dateutil does.
+            iso_year, iso_week, _ = day.isocalendar()
+            year_weeks = date(iso_year, 12, 28).isocalendar()[1]
+            allowed = {w if w > 0 else year_weeks + 1 + w
+                       for w in _rrule_ints(parts["BYWEEKNO"])}
+            if iso_week not in allowed:
+                return False
     if "BYDAY" in parts and _RRULE_WEEKDAYS[day.weekday()] not in _rrule_weekdays(parts["BYDAY"]):
         return False
     return True

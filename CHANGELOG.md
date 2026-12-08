@@ -48,6 +48,7 @@
 * Adjust: sharing/update: change of User is only supported for sharing-by-group, reject change of PathMapped
 * Improve: storage/hook: escape all placeholder values with same method
 * Fix: PROPPATCH on shared collection with properties overlay is rejected in case mapped collection is not existing
+* Fix: the check for recurrence rules that never match rejected a valid negative `BYWEEKNO` (a week counted back from the end of the year, e.g. `BYWEEKNO=-1` for the last week) on `PUT`, and an item stored with one was not expanded on `REPORT`
 
 ## 3.9.2
 * Fix: [server] report an inactive SSL protocol before assigning version 0

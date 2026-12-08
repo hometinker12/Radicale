@@ -52,6 +52,14 @@ def _visit(body, range_fn, infinity_fn):
     ("FREQ=MONTHLY;BYMONTHDAY=30;BYMONTH=2;COUNT=1", datetime.date(2025, 1, 1)),
     # Time-level frequency with unsatisfiable date parts.
     ("FREQ=MINUTELY;BYMONTHDAY=31;BYMONTH=2;COUNT=1", datetime.date(2025, 1, 1)),
+    # The last ISO week of a year never falls in June.
+    ("FREQ=YEARLY;BYWEEKNO=-1;BYMONTH=6;COUNT=1", datetime.date(2025, 1, 1)),
+    # The last ISO week starts on December 22 at the earliest.
+    ("FREQ=YEARLY;BYWEEKNO=-1;BYMONTH=12;BYMONTHDAY=21;COUNT=1", datetime.date(2025, 1, 1)),
+    # -53 is week 1 of a 53-week year, which never contains January 7.
+    ("FREQ=YEARLY;BYWEEKNO=-53;BYMONTH=1;BYMONTHDAY=7;COUNT=1", datetime.date(2025, 1, 1)),
+    # January 1 is never in the second-to-last ISO week.
+    ("FREQ=YEARLY;BYWEEKNO=-2;BYMONTH=1;BYMONTHDAY=1;COUNT=1", datetime.date(2025, 1, 1)),
 ])
 def test_probe_rejects_unsatisfiable_rules(rrule, dtstart):
     assert not probe_rrule_satisfiable(rrule, dtstart)
@@ -69,6 +77,14 @@ def test_probe_rejects_unsatisfiable_rules(rrule, dtstart):
     ("FREQ=DAILY;INTERVAL=30;BYMONTH=2;COUNT=1", datetime.date(2025, 1, 1)),
     # WKST other than MO with BYWEEKNO: probe skips the week check.
     ("FREQ=YEARLY;BYWEEKNO=53;WKST=SU;COUNT=1", datetime.date(2025, 1, 1)),
+    # The Monday of the last ISO week exists in every year.
+    ("FREQ=YEARLY;BYWEEKNO=-1;BYDAY=MO", datetime.date(2025, 1, 1)),
+    # The earliest day a last ISO week can start on.
+    ("FREQ=YEARLY;BYWEEKNO=-1;BYMONTH=12;BYMONTHDAY=22", datetime.date(2025, 1, 1)),
+    # January 3 can belong to the last ISO week of the previous year.
+    ("FREQ=YEARLY;BYWEEKNO=-1;BYMONTH=1;BYMONTHDAY=3", datetime.date(2025, 1, 1)),
+    # -53 exists only in 53-week years, as their week 1.
+    ("FREQ=YEARLY;BYWEEKNO=-53;BYMONTH=1;BYMONTHDAY=4", datetime.date(2025, 1, 1)),
 ])
 def test_probe_accepts_satisfiable_rules(rrule, dtstart):
     assert probe_rrule_satisfiable(rrule, dtstart)
@@ -100,6 +116,17 @@ def test_satisfiable_rrule_is_still_expanded():
     _visit(body, lambda s, e, r: seen.append(s) or False,
            lambda _start: False)
     assert len(seen) == 3
+
+
+def test_negative_byweekno_rrule_is_expanded():
+    body = ("BEGIN:VEVENT\r\nUID:lastweek@example.com\r\n"
+            "DTSTAMP:20250101T000000Z\r\nDTSTART:20250101T100000Z\r\n"
+            "DURATION:PT1H\r\nRRULE:FREQ=YEARLY;BYWEEKNO=-1;BYDAY=MO;COUNT=2\r\n"
+            "END:VEVENT\r\n")
+    seen = []
+    _visit(body, lambda s, e, r: seen.append(s) or False,
+           lambda _start: False)
+    assert len(seen) == 2
 
 
 # --- PUT-time rejection ------------------------------------------------------
