@@ -366,6 +366,32 @@ def check_and_sanitize_items(
                     logger.error("Recurrence rule %r in %s in object %r REJECTED, rule has no occurrences", component.rrule.value, component.name, component_uid)
                     raise ValueError("Recurrence rule in %s in object %r has no occurrences"
                                      % (component.name, component_uid))
+            elif hasattr(component, "exrule"):
+                # vobject adds the EXRULE lines to the rule set without an RRULE too, and dateutil scans each of them
+                _probe_start = getattr(component, "dtstart", None) or (getattr(component, "due", None) if component.name == "VTODO" else None)
+                if _probe_start is not None:
+                    _dtstart_probe = _probe_start.value
+                    if isinstance(_dtstart_probe, datetime.datetime):
+                        _dtstart_probe = _dtstart_probe.date()
+                    _unsatisfiable = next(radicale_filter.unsatisfiable_rules(
+                        [line.value for line in component.contents["exrule"]], _dtstart_probe), None)
+                    if _unsatisfiable is not None:
+                        logger.error("Recurrence rule %r in %s in object %r REJECTED, rule never matches (unsatisfiable date-level parts)",
+                                     _unsatisfiable, component.name, component_uid)
+                        raise ValueError("Recurrence rule line in %s in object %r never matches"
+                                         % (component.name, component_uid))
+                    # parts the probe cannot check (e.g. BYSETPOS): dateutil must reach the first occurrence in time
+                    try:
+                        next(radicale_filter.scan_limited(lambda: component.getrruleset(addRDate=True)), None)
+                    except radicale_filter.RruleScanLimit as e:
+                        logger.error("Recurrence rule %r in %s in object %r REJECTED, used up its scan budget (%g s of CPU time plus %g s per occurrence)",
+                                     [line.value for line in component.contents["exrule"]], component.name, component_uid,
+                                     radicale_filter.RRULE_SCAN_SECONDS, radicale_filter.RRULE_SCAN_PER_OCCURRENCE)
+                        raise ValueError("Recurrence rule in %s in object %r takes too long to expand"
+                                         % (component.name, component_uid)) from e
+                    except Exception as e:
+                        raise ValueError("Invalid recurrence rules in %s in object %r"
+                                         % (component.name, component_uid)) from e
     elif tag == "VADDRESSBOOK":
         # https://tools.ietf.org/html/rfc6352#section-5.1
         object_uids = set()

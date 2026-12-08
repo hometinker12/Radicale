@@ -185,6 +185,49 @@ def test_put_of_vtodo_without_dtstart_is_probed_from_due():
         check_and_sanitize_items([text], max_vevent_rrule_occurrence=50000, tag="VCALENDAR")
 
 
+@pytest.mark.parametrize("body,message", [
+    # vobject scans the EXRULE for the RDATE without an RRULE too.
+    ("BEGIN:VEVENT\r\nUID:exonly@example.com\r\nDTSTAMP:20250101T000000Z\r\n"
+     "DTSTART:20250101T100000Z\r\nDURATION:PT1H\r\nRDATE:20250201T100000Z\r\n"
+     "EXRULE:FREQ=DAILY;BYMONTH=2;BYMONTHDAY=31\r\nEND:VEVENT\r\n",
+     "never matches"),
+    # A VTODO without DTSTART starts at DUE.
+    ("BEGIN:VTODO\r\nUID:exonly@example.com\r\nDTSTAMP:20250101T000000Z\r\n"
+     "DUE:20250101T100000Z\r\nRDATE:20250201T100000Z\r\n"
+     "EXRULE:FREQ=DAILY;BYMONTH=2;BYMONTHDAY=31\r\nEND:VTODO\r\n",
+     "never matches"),
+    # An EXRULE that matches is accepted.
+    ("BEGIN:VEVENT\r\nUID:exonly@example.com\r\nDTSTAMP:20250101T000000Z\r\n"
+     "DTSTART:20250101T100000Z\r\nDURATION:PT1H\r\nRDATE:20250201T100000Z\r\n"
+     "EXRULE:FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=28\r\nEND:VEVENT\r\n",
+     None),
+    # Only a VTODO starts at DUE: vobject builds no rule set for this one.
+    ("BEGIN:VJOURNAL\r\nUID:exonly@example.com\r\nDTSTAMP:20250101T000000Z\r\n"
+     "DUE:20250101T100000Z\r\nRDATE:20250201T100000Z\r\n"
+     "EXRULE:FREQ=DAILY;BYMONTH=2;BYMONTHDAY=31\r\nEND:VJOURNAL\r\n",
+     None),
+    # A part the probe cannot check: dateutil runs out of time.
+    ("BEGIN:VEVENT\r\nUID:exonly@example.com\r\nDTSTAMP:20250101T000000Z\r\n"
+     "DTSTART:20250101T100000Z\r\nDURATION:PT1H\r\nRDATE:20250201T100000Z\r\n"
+     "EXRULE:FREQ=DAILY;BYSETPOS=2\r\nEND:VEVENT\r\n",
+     "takes too long to expand"),
+    # A line vobject cannot parse.
+    ("BEGIN:VEVENT\r\nUID:exonly@example.com\r\nDTSTAMP:20250101T000000Z\r\n"
+     "DTSTART:20250101T100000Z\r\nDURATION:PT1H\r\nRDATE:20250201T100000Z\r\n"
+     "EXRULE:FREQ=YEARLY;BYMONTH=x\r\nEND:VEVENT\r\n",
+     "Invalid recurrence rules"),
+])
+def test_put_of_exrule_without_rrule_is_probed(body, message, monkeypatch):
+    monkeypatch.setattr(radicale_filter, "RRULE_SCAN_SECONDS", 0.1)
+    monkeypatch.setattr(radicale_filter, "RRULE_SCAN_PER_OCCURRENCE", 0)
+    text = vobject.readOne(_ics(body))
+    if message is None:
+        check_and_sanitize_items([text], max_vevent_rrule_occurrence=50000, tag="VCALENDAR")
+        return
+    with pytest.raises(ValueError, match=message):
+        check_and_sanitize_items([text], max_vevent_rrule_occurrence=50000, tag="VCALENDAR")
+
+
 def test_put_of_other_component_with_due_is_not_probed():
     # Only a VTODO takes DUE as the start of its rules: vobject builds no
     # rule set for another component without DTSTART, and DUE is not a
