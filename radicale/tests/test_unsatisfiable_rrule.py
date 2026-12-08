@@ -179,6 +179,37 @@ def test_put_of_rule_that_scans_too_long_is_rejected(monkeypatch, rrule):
         check_and_sanitize_items([text], max_vevent_rrule_occurrence=10000, tag="VCALENDAR")
 
 
+def test_put_count_stops_one_past_the_limit():
+    # The UNTIL estimate sees 10000 days, but BYHOUR and BYMINUTE make 14.4
+    # million occurrences; the count stops at the limit + 1 instead of
+    # enumerating all of them (tens of seconds).
+    text = vobject.readOne(_ics(
+        "BEGIN:VEVENT\r\nUID:minutely@example.com\r\n"
+        "DTSTAMP:20250101T000000Z\r\nDTSTART:20250101T000000Z\r\n"
+        "DURATION:PT1M\r\nRRULE:FREQ=DAILY;BYHOUR=" + ",".join(map(str, range(24))) +
+        ";BYMINUTE=" + ",".join(map(str, range(60))) + ";UNTIL=20520519T000000Z\r\n"
+        "END:VEVENT\r\n"))
+    start = radicale_filter._thread_time()
+    with pytest.raises(ValueError, match=r": 10001 \(limit: 10000\)"):
+        check_and_sanitize_items([text], max_vevent_rrule_occurrence=10000, tag="VCALENDAR")
+    # Counting all of them takes about 20 s.
+    assert radicale_filter._thread_time() - start < 5
+
+
+def test_put_count_runs_to_the_end_without_a_limit(monkeypatch):
+    monkeypatch.setattr(radicale_filter, "RRULE_SCAN_SECONDS", 0.1)
+    monkeypatch.setattr(radicale_filter, "RRULE_SCAN_PER_OCCURRENCE", 0)
+    # With max_vevent_rrule_occurrence = 0 nothing stops the count early, so
+    # the scan behind the first February 29ths still runs out of budget.
+    text = vobject.readOne(_ics(
+        "BEGIN:VEVENT\r\nUID:leapday@example.com\r\n"
+        "DTSTAMP:20250101T000000Z\r\nDTSTART:20280229T100000Z\r\n"
+        "DURATION:PT1H\r\nRRULE:FREQ=DAILY;BYMONTH=2;BYMONTHDAY=29;COUNT=2000\r\n"
+        "END:VEVENT\r\n"))
+    with pytest.raises(ValueError, match="takes too long to expand"):
+        check_and_sanitize_items([text], max_vevent_rrule_occurrence=0, tag="VCALENDAR")
+
+
 def test_put_of_infinite_rule_without_start_passes():
     # vobject builds no rule set without DTSTART (or DUE): nothing to expand.
     text = vobject.readOne(_ics(
