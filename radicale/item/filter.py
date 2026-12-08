@@ -567,7 +567,8 @@ def visit_time_ranges(vobject_item: vobject.base.Component, child_name: str,
         # nothing, so the occurrence cap in _capped_iter never trips,
         # while dateutil internally scans toward the far future.
         for rrule in child.contents.get("rrule", []):
-            dtstart_comp = getattr(child, "dtstart", None)
+            # vobject starts the rules of a VTODO without DTSTART at DUE
+            dtstart_comp = getattr(child, "dtstart", None) or (getattr(child, "due", None) if child.name == "VTODO" else None)
             if dtstart_comp is None:
                 continue
             dtstart_value = dtstart_comp.value

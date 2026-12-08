@@ -166,6 +166,42 @@ def test_put_of_unsatisfiable_later_line_is_rejected(lines, caplog):
     assert repr(lines.split("\r\n")[1].split(":", 1)[1]) in caplog.text
 
 
+_VTODO_DUE_ONLY = ("BEGIN:VTODO\r\nUID:todo@example.com\r\n"
+                   "DTSTAMP:20250101T000000Z\r\nDUE:20250101T100000Z\r\n"
+                   "RRULE:FREQ=DAILY;BYMONTH=2;BYMONTHDAY=31;COUNT=1\r\n"
+                   "END:VTODO\r\n")
+
+
+def test_put_of_vtodo_without_dtstart_is_probed_from_due():
+    # vobject starts the rules of a VTODO without DTSTART at DUE.
+    text = vobject.readOne(_ics(_VTODO_DUE_ONLY))
+    with pytest.raises(ValueError, match="'todo@example.com' has no occurrences"):
+        check_and_sanitize_items([text], max_vevent_rrule_occurrence=50000, tag="VCALENDAR")
+
+
+def test_put_of_other_component_with_due_is_not_probed():
+    # Only a VTODO takes DUE as the start of its rules: vobject builds no
+    # rule set for another component without DTSTART, and DUE is not a
+    # date there.
+    text = vobject.readOne(_ics(
+        "BEGIN:VJOURNAL\r\nUID:journal@example.com\r\n"
+        "DTSTAMP:20250101T000000Z\r\nDUE:20250101T100000Z\r\n"
+        "RRULE:FREQ=DAILY;BYMONTH=2;BYMONTHDAY=31\r\n"
+        "END:VJOURNAL\r\n"))
+    check_and_sanitize_items([text], max_vevent_rrule_occurrence=50000, tag="VCALENDAR")
+
+
+def test_report_of_vtodo_without_dtstart_is_probed_from_due(caplog):
+    caplog.set_level(logging.WARNING, logger="radicale")
+    item = Item(collection_path="calendar", vobject_item=vobject.readOne(_ics(_VTODO_DUE_ONLY)))
+    seen = []
+    visit_time_ranges(item.vobject_item, "VTODO",
+                      lambda s, e, r: seen.append(s) or False,
+                      lambda _start: False)
+    assert seen == []
+    assert "unsatisfiable recurrence rule" in caplog.text
+
+
 @pytest.mark.parametrize("line", [
     "RRULE:FREQ=YEARLY;BYWEEKNO=1;WKST=",
     "EXRULE:FREQ=YEARLY;BYMONTH=x",

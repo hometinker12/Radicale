@@ -270,8 +270,10 @@ def check_and_sanitize_items(
                 # early check for unsatisfiable date-level parts (e.g. FREQ=DAILY;BYMONTH=2;BYMONTHDAY=31;COUNT=1) to avoid DoS:
                 # such a rule never yields an occurrence, so neither the COUNT nor the UNTIL heuristic below applies, and
                 # the "last resort" check below (len(list(rruleset))) would enumerate toward the far future without end
-                if hasattr(component, "dtstart"):
-                    _dtstart_probe = component.dtstart.value
+                # vobject starts the rules of a VTODO without DTSTART at DUE
+                _probe_start = getattr(component, "dtstart", None) or (getattr(component, "due", None) if component.name == "VTODO" else None)
+                if _probe_start is not None:
+                    _dtstart_probe = _probe_start.value
                     if isinstance(_dtstart_probe, datetime.datetime):
                         _dtstart_probe = _dtstart_probe.date()
                     if not radicale_filter.probe_rrule_satisfiable(component.rrule.value, _dtstart_probe):
