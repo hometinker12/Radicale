@@ -49,6 +49,7 @@
 * Improve: storage/hook: escape all placeholder values with same method
 * Fix: PROPPATCH on shared collection with properties overlay is rejected in case mapped collection is not existing
 * Fix: the check for recurrence rules that never match rejected a valid negative `BYWEEKNO` (a week counted back from the end of the year, e.g. `BYWEEKNO=-1` for the last week) on `PUT`, and an item stored with one was not expanded on `REPORT`
+* Fix: the expansion of recurrence rules stops once dateutil has scanned for about 2 s of CPU time without finding occurrences (each occurrence found earns back 0.2 ms, so each expansion costs at most about 2 s plus 0.2 ms per occurrence), also when `[server] max_vevent_rrule_occurrence` is `0`. This bounds rules that match rarely or never in a way the check for rules that never match does not detect (e.g. `BYSETPOS` or `BYEASTER`), which dateutil used to scan up to the year 9999; rules that match often are expanded as before. `PUT` rejects such a rule, and also an infinite rule without any occurrence; `REPORT` (also with `expand`) logs a warning and leaves out the remaining occurrences
 
 ## 3.9.2
 * Fix: [server] report an inactive SSL protocol before assigning version 0

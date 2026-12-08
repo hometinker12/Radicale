@@ -17,11 +17,16 @@
 """Unsatisfiable recurrence rules are rejected and never expanded."""
 
 import datetime
+import logging
+import xml.etree.ElementTree as ET
 
+import dateutil.rrule
 import pytest
 import vobject
 
+from radicale.app import report as radicale_report
 from radicale.item import Item, check_and_sanitize_items
+from radicale.item import filter as radicale_filter
 from radicale.item.filter import probe_rrule_satisfiable, visit_time_ranges
 
 
@@ -148,3 +153,259 @@ def test_put_of_satisfiable_rrule_still_passes():
         "DURATION:PT1H\r\nRRULE:FREQ=DAILY;BYMONTH=2;BYMONTHDAY=29;COUNT=1\r\n"
         "END:VEVENT\r\n"))
     check_and_sanitize_items([text], max_vevent_rrule_occurrence=50000, tag="VCALENDAR")
+
+
+# --- rules the probe cannot rule out are bounded by CPU time ----------------
+
+@pytest.mark.parametrize("rrule", [
+    # Fewer than 2000 February 29ths are left before the year 9999, so
+    # dateutil scans every day up to it while counting.
+    "FREQ=DAILY;BYMONTH=2;BYMONTHDAY=29;COUNT=2000",
+    # A daily set holds one day, so BYSETPOS=2 never selects one; an
+    # infinite rule is not counted, but must reach its first occurrence.
+    "FREQ=DAILY;BYSETPOS=2",
+])
+def test_put_of_rule_that_scans_too_long_is_rejected(monkeypatch, rrule):
+    monkeypatch.setattr(radicale_filter, "RRULE_SCAN_SECONDS", 0.1)
+    # Count every scanned period, also on hosts that find a February 29th
+    # in less than RRULE_SCAN_PER_OCCURRENCE.
+    monkeypatch.setattr(radicale_filter, "RRULE_SCAN_PER_OCCURRENCE", 0)
+    text = vobject.readOne(_ics(
+        "BEGIN:VEVENT\r\nUID:slow@example.com\r\n"
+        "DTSTAMP:20250101T000000Z\r\nDTSTART:20250101T100000Z\r\n"
+        "DURATION:PT1H\r\nRRULE:" + rrule + "\r\n"
+        "END:VEVENT\r\n"))
+    with pytest.raises(ValueError, match="slow@example.com.* takes too long to expand"):
+        check_and_sanitize_items([text], max_vevent_rrule_occurrence=10000, tag="VCALENDAR")
+
+
+def test_put_of_infinite_rule_without_start_passes():
+    # vobject builds no rule set without DTSTART (or DUE): nothing to expand.
+    text = vobject.readOne(_ics(
+        "BEGIN:VJOURNAL\r\nUID:journal@example.com\r\n"
+        "DTSTAMP:20250101T000000Z\r\nRRULE:FREQ=DAILY\r\n"
+        "END:VJOURNAL\r\n"))
+    check_and_sanitize_items([text], max_vevent_rrule_occurrence=10000, tag="VCALENDAR")
+
+
+def test_put_of_infinite_rule_without_occurrences_is_rejected(monkeypatch):
+    # dateutil scans to the year 9999 (well under 1 s); don't run out of time.
+    monkeypatch.setattr(radicale_filter, "RRULE_SCAN_SECONDS", 60)
+    # The probe does not evaluate BYEASTER, and Easter never falls in January.
+    text = vobject.readOne(_ics(
+        "BEGIN:VEVENT\r\nUID:easter@example.com\r\n"
+        "DTSTAMP:20250101T000000Z\r\nDTSTART:20250101T100000Z\r\n"
+        "DURATION:PT1H\r\nRRULE:FREQ=YEARLY;BYEASTER=0;BYMONTH=1\r\n"
+        "END:VEVENT\r\n"))
+    with pytest.raises(ValueError, match="has no occurrences"):
+        check_and_sanitize_items([text], max_vevent_rrule_occurrence=10000, tag="VCALENDAR")
+
+
+@pytest.mark.parametrize("rrule", [
+    # A daily set holds one day, so BYSETPOS=2 never selects one.
+    "FREQ=DAILY;BYSETPOS=2;COUNT=1",
+    "FREQ=DAILY;BYSETPOS=2",
+])
+def test_rule_that_scans_too_long_stops_expanding(monkeypatch, caplog, rrule):
+    monkeypatch.setattr(radicale_filter, "RRULE_SCAN_SECONDS", 0.1)
+    caplog.set_level(logging.WARNING, logger="radicale")
+    body = ("BEGIN:VEVENT\r\nUID:setpos@example.com\r\n"
+            "DTSTAMP:20250101T000000Z\r\nDTSTART:20250101T100000Z\r\n"
+            "DURATION:PT1H\r\nRRULE:" + rrule + "\r\n"
+            "END:VEVENT\r\n")
+    seen = []
+    start = radicale_filter._thread_time()
+    _visit(body, lambda s, e, r: seen.append(s) or False,
+           lambda _start: False)
+    # One stop at the limit, not a scan up to the year 9999 (seconds).
+    assert radicale_filter._thread_time() - start < 1
+    assert seen == []
+    assert caplog.text.count("stopping its expansion") == 1
+
+
+def test_rule_that_scans_too_long_keeps_found_occurrences(monkeypatch, caplog):
+    monkeypatch.setattr(radicale_filter, "RRULE_SCAN_SECONDS", 0.1)
+    # Count every scanned period, also on hosts that find a February 29th
+    # in less than RRULE_SCAN_PER_OCCURRENCE.
+    monkeypatch.setattr(radicale_filter, "RRULE_SCAN_PER_OCCURRENCE", 0)
+    caplog.set_level(logging.WARNING, logger="radicale")
+    item = Item(collection_path="calendar", vobject_item=vobject.readOne(_ics(
+        "BEGIN:VEVENT\r\nUID:leapday@example.com\r\n"
+        "DTSTAMP:20250101T000000Z\r\nDTSTART:20280229T100000Z\r\n"
+        "DURATION:PT1H\r\nRRULE:FREQ=DAILY;BYMONTH=2;BYMONTHDAY=29;COUNT=2000\r\n"
+        "END:VEVENT\r\n")))
+    seen = []
+    visit_time_ranges(item.vobject_item, "VEVENT",
+                      lambda s, e, r: seen.append(s) or False,
+                      lambda _start: False)
+    assert 0 < len(seen) < 1900
+    assert caplog.text.count("stopping its expansion") == 1
+
+
+def test_rule_that_matches_often_is_expanded_however_far(monkeypatch):
+    # Only scanning without finding occurrences counts against the limit:
+    # an infinite rule that matches every minute reaches a range 44640
+    # occurrences after DTSTART.
+    monkeypatch.setattr(radicale_filter, "RRULE_SCAN_SECONDS", 0.2)
+    item = Item(collection_path="calendar", vobject_item=vobject.readOne(_ics(
+        "BEGIN:VEVENT\r\nUID:minutely@example.com\r\n"
+        "DTSTAMP:20250101T000000Z\r\nDTSTART:20250101T000000Z\r\n"
+        "DURATION:PT1M\r\nRRULE:FREQ=MINUTELY\r\n"
+        "END:VEVENT\r\n")))
+    target = datetime.datetime(2025, 2, 1, tzinfo=datetime.timezone.utc)
+    found = []
+
+    def range_fn(start, end, is_recurrence):
+        if start >= target:
+            found.append(start)
+            return True
+        return False
+
+    visit_time_ranges(item.vobject_item, "VEVENT", range_fn,
+                      lambda _start: False)
+    assert found == [target]
+
+
+def test_expand_of_rule_that_scans_too_long_leaves_it_out(monkeypatch, caplog):
+    monkeypatch.setattr(radicale_filter, "RRULE_SCAN_SECONDS", 0.1)
+    caplog.set_level(logging.WARNING, logger="radicale")
+    item = Item(collection_path="calendar", href="setpos.ics", vobject_item=vobject.readOne(_ics(
+        "BEGIN:VEVENT\r\nUID:setpos@example.com\r\n"
+        "DTSTAMP:20250101T000000Z\r\nDTSTART:20250101T100000Z\r\n"
+        "DURATION:PT1H\r\nRRULE:FREQ=DAILY;BYSETPOS=2;COUNT=1\r\n"
+        "END:VEVENT\r\n")))
+    utc = datetime.timezone.utc
+    start = radicale_filter._thread_time()
+    _, n_vevents = radicale_report._expand(
+        ET.Element("calendar-data"), item,
+        start=datetime.datetime(2025, 1, 1, tzinfo=utc),
+        end=datetime.datetime(2026, 1, 1, tzinfo=utc), max_occurrence=10)
+    # One stop at the limit, not a scan up to the year 9999 (seconds).
+    assert radicale_filter._thread_time() - start < 1
+    assert n_vevents == 0
+    assert "'setpos.ics' used up its scan budget" in caplog.text
+
+
+def test_expand_of_rule_that_scans_too_long_keeps_found_occurrences(monkeypatch, caplog):
+    monkeypatch.setattr(radicale_filter, "RRULE_SCAN_SECONDS", 0.1)
+    # Count every scanned period, also on hosts that find a February 29th
+    # in less than RRULE_SCAN_PER_OCCURRENCE.
+    monkeypatch.setattr(radicale_filter, "RRULE_SCAN_PER_OCCURRENCE", 0)
+    caplog.set_level(logging.WARNING, logger="radicale")
+    item = Item(collection_path="calendar", href="leapday.ics", vobject_item=vobject.readOne(_ics(
+        "BEGIN:VEVENT\r\nUID:leapday@example.com\r\n"
+        "DTSTAMP:20250101T000000Z\r\nDTSTART:20280229T100000Z\r\n"
+        "DURATION:PT1H\r\nRRULE:FREQ=DAILY;BYMONTH=2;BYMONTHDAY=29;COUNT=2000\r\n"
+        "END:VEVENT\r\n")))
+    utc = datetime.timezone.utc
+    # About 1700 February 29ths fall into the range.
+    _, n_vevents = radicale_report._expand(
+        ET.Element("calendar-data"), item,
+        start=datetime.datetime(2028, 1, 1, tzinfo=utc),
+        end=datetime.datetime(9000, 1, 1, tzinfo=utc), max_occurrence=0)
+    assert 0 < n_vevents < 1600
+    assert "'leapday.ics' used up its scan budget" in caplog.text
+
+
+def test_expand_includes_occurrences_at_both_ends_of_the_range():
+    # As rruleset.between(start, end, inc=True) did.
+    item = Item(collection_path="calendar", vobject_item=vobject.readOne(_ics(
+        "BEGIN:VEVENT\r\nUID:weekly@example.com\r\n"
+        "DTSTAMP:20250101T000000Z\r\nDTSTART:20250106T100000Z\r\n"
+        "RRULE:FREQ=WEEKLY;COUNT=4\r\n"
+        "END:VEVENT\r\n")))
+    utc = datetime.timezone.utc
+    _, n_vevents = radicale_report._expand(
+        ET.Element("calendar-data"), item,
+        start=datetime.datetime(2025, 1, 13, 10, tzinfo=utc),
+        end=datetime.datetime(2025, 1, 20, 10, tzinfo=utc), max_occurrence=10)
+    assert n_vevents == 2
+
+
+@pytest.mark.parametrize("freq", [dateutil.rrule.YEARLY, dateutil.rrule.MONTHLY,
+                                  dateutil.rrule.WEEKLY, dateutil.rrule.DAILY])
+def test_scan_limit_stops_every_frequency(freq):
+    with radicale_filter.rrule_scan_limit(-1):
+        with pytest.raises(radicale_filter.RruleScanLimit):
+            list(dateutil.rrule.rrule(freq, count=3, dtstart=datetime.datetime(2025, 1, 1)))
+
+
+def test_scan_limit_nests():
+    start = datetime.datetime(2025, 1, 1)
+    with radicale_filter.rrule_scan_limit(60):
+        with radicale_filter.rrule_scan_limit(-1):
+            pass
+        # The inner limit ends with its block.
+        assert len(list(dateutil.rrule.rrule(dateutil.rrule.DAILY, count=3, dtstart=start))) == 3
+    with radicale_filter.rrule_scan_limit(-1):
+        with radicale_filter.rrule_scan_limit(60):
+            # An inner block does not extend the outer limit.
+            with pytest.raises(radicale_filter.RruleScanLimit):
+                list(dateutil.rrule.rrule(dateutil.rrule.DAILY, count=3, dtstart=start))
+
+
+@pytest.fixture
+def fake_clock(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(radicale_filter, "_thread_time", lambda: clock[0])
+    monkeypatch.setattr(radicale_filter, "RRULE_SCAN_SECONDS", 2.0)
+    monkeypatch.setattr(radicale_filter, "RRULE_SCAN_PER_OCCURRENCE", 0.001)
+    return clock
+
+
+def _steps(clock, costs):
+    """Yield one occurrence per cost, after advancing the clock by it."""
+    probe = dateutil.rrule.rrule(dateutil.rrule.DAILY, count=1,
+                                 dtstart=datetime.datetime(2025, 1, 1))
+    for cost in costs:
+        clock[0] += cost
+        list(probe)  # dateutil checks the deadline once per scanned period
+        yield cost
+
+
+def test_scan_limited_refill_is_capped_at_the_full_budget(fake_clock):
+    # 5000 free occurrences earn back 5 s, but never more than the 2 s budget.
+    with pytest.raises(radicale_filter.RruleScanLimit):
+        list(radicale_filter.scan_limited(lambda: _steps(fake_clock, [0.0] * 5000 + [3.0])))
+    assert len(list(radicale_filter.scan_limited(lambda: _steps(fake_clock, [0.0] * 5000 + [1.9])))) == 5001
+
+
+def test_scan_limited_charges_the_build_and_refills_per_occurrence(fake_clock):
+    def expand(costs):
+        fake_clock[0] += 1.5  # vobject scanning while it builds the set
+        return _steps(fake_clock, costs)
+    with pytest.raises(radicale_filter.RruleScanLimit):
+        list(radicale_filter.scan_limited(lambda: expand([1.0])))
+    # 0.5 s left after the build; the first occurrence costs 0.3 s and earns
+    # back 1 ms, which the second one needs.
+    with pytest.raises(radicale_filter.RruleScanLimit):
+        list(radicale_filter.scan_limited(lambda: expand([0.3, 0.3])))
+    assert len(list(radicale_filter.scan_limited(lambda: expand([0.3, 0.2005])))) == 2
+
+
+def test_scan_limited_keeps_an_outer_limit(fake_clock):
+    # Each step fits the 2 s budget, but the second one passes the outer limit.
+    with radicale_filter.rrule_scan_limit(0.5):
+        with pytest.raises(radicale_filter.RruleScanLimit):
+            list(radicale_filter.scan_limited(lambda: _steps(fake_clock, [0.3, 0.3])))
+    assert len(list(radicale_filter.scan_limited(lambda: _steps(fake_clock, [0.3, 0.3])))) == 2
+
+
+def test_scan_limit_skips_timezone_rules():
+    # dateutil.tz fills the cache of a VTIMEZONE rule under a lock, from a
+    # generator that every later lookup shares, so the limit must not stop it.
+    tz = vobject.readOne(_ics(
+        "BEGIN:VTIMEZONE\r\nTZID:Test/ScanLimit\r\n"
+        "BEGIN:STANDARD\r\nDTSTART:19701025T030000\r\n"
+        "RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\r\n"
+        "TZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\nEND:STANDARD\r\n"
+        "BEGIN:DAYLIGHT\r\nDTSTART:19700329T020000\r\n"
+        "RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU\r\n"
+        "TZOFFSETFROM:+0100\r\nTZOFFSETTO:+0200\r\nEND:DAYLIGHT\r\n"
+        "END:VTIMEZONE\r\n")).vtimezone.gettzinfo()
+    start = datetime.datetime(2025, 1, 1)
+    with radicale_filter.rrule_scan_limit(-1):
+        assert datetime.datetime(2030, 6, 1, tzinfo=tz).utcoffset() == datetime.timedelta(hours=2)
+        with pytest.raises(radicale_filter.RruleScanLimit):
+            list(dateutil.rrule.rrule(dateutil.rrule.DAILY, count=3, dtstart=start))
+    assert datetime.datetime(2031, 1, 1, tzinfo=tz).utcoffset() == datetime.timedelta(hours=1)

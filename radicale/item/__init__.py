@@ -332,14 +332,27 @@ def check_and_sanitize_items(
                         ";COUNT=" not in component.rrule.value):
                     infinite = True
 
+                try:
+                    if infinite is False:
+                        rrule_entries = len(list(radicale_filter.scan_limited(lambda: rruleset)))
+                    elif rruleset is not None:
+                        # an infinite rule is not counted, but it must reach its first occurrence
+                        first_occurrence = next(radicale_filter.scan_limited(lambda: rruleset), None)
+                except radicale_filter.RruleScanLimit as e:
+                    logger.error("Recurrence rule %r in %s in object %r REJECTED, used up its scan budget (%g s of CPU time plus %g s per occurrence)", component.rrule.value, component.name, component_uid, radicale_filter.RRULE_SCAN_SECONDS, radicale_filter.RRULE_SCAN_PER_OCCURRENCE)
+                    raise ValueError("Recurrence rule in %s in object %r takes too long to expand"
+                                     % (component.name, component_uid)) from e
                 if infinite is False:
-                    rrule_entries = len(list(rruleset))
                     if max_vevent_rrule_occurrence > 0 and rrule_entries > max_vevent_rrule_occurrence:
                         logger.warning("Recurrence rule %r entries in %s in object %r: %d (calculated/REJECTED/limit: %d)", component.rrule.value, component.name, component_uid, rrule_entries, max_vevent_rrule_occurrence)
                         raise ValueError("Too many recurrence rule entries in %s in object %r: %d (limit: %d)"
                                          % (component.name, component_uid, rrule_entries, max_vevent_rrule_occurrence))
                     else:
                         logger.debug("Recurrence rule %r entries in %s in object %r: %d (calculated/PASSED/limit: %d)", component.rrule.value, component.name, component_uid, rrule_entries, max_vevent_rrule_occurrence)
+                elif rruleset is not None and first_occurrence is None:
+                    logger.error("Recurrence rule %r in %s in object %r REJECTED, rule has no occurrences", component.rrule.value, component.name, component_uid)
+                    raise ValueError("Recurrence rule in %s in object %r has no occurrences"
+                                     % (component.name, component_uid))
     elif tag == "VADDRESSBOOK":
         # https://tools.ietf.org/html/rfc6352#section-5.1
         object_uids = set()

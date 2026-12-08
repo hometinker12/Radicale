@@ -948,6 +948,13 @@ setting limits the lookup to prevent potential denial of service
 attacks on large time frames. If the limit is reached, an HTTP error
 is thrown instead of accepting the item.
 
+Independently of this setting, also when it is `0`, the expansion of
+recurrence rules stops once it has scanned for about 2 seconds of CPU
+time without finding occurrences (each occurrence found earns back
+0.2 ms, so each expansion costs at most about 2 seconds plus 0.2 ms
+per occurrence): `PUT` rejects the item, and `REPORT` (also with `expand`)
+logs a warning and leaves out the remaining occurrences.
+
 Default: `10000`
 
 ##### timeout
