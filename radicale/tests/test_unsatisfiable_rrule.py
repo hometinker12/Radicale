@@ -562,6 +562,40 @@ def test_unsatisfiable_rules_stops_probing_after_the_budget(fake_clock, monkeypa
     assert probed == ["a", "never1"]
 
 
+def test_report_probes_stop_after_the_budget(fake_clock, monkeypatch):
+    probed = []
+
+    def probe(rule, dtstart):
+        probed.append(rule)
+        fake_clock[0] += 1.5
+        return True
+    monkeypatch.setattr(radicale_filter, "probe_rrule_satisfiable", probe)
+    seen = []
+    _visit("BEGIN:VEVENT\r\nUID:budget@example.com\r\n"
+           "DTSTAMP:20250101T000000Z\r\nDTSTART:20250101T100000Z\r\n"
+           "DURATION:PT1H\r\nRRULE:FREQ=WEEKLY;COUNT=3\r\n"
+           "RRULE:FREQ=WEEKLY;COUNT=2\r\nRRULE:FREQ=WEEKLY;COUNT=1\r\n"
+           "END:VEVENT\r\n",
+           lambda s, e, r: seen.append(s) or False, lambda _start: False)
+    # The probes stop once they used up the 2 s budget (after the second);
+    # the scan budget bounds the third line.
+    assert len(probed) == 2
+    assert len(seen) == 3
+
+
+def test_report_warning_names_the_line_that_never_matches(caplog):
+    caplog.set_level(logging.WARNING, logger="radicale")
+    seen = []
+    _visit("BEGIN:VEVENT\r\nUID:named@example.com\r\n"
+           "DTSTAMP:20250101T000000Z\r\nDTSTART:20250101T100000Z\r\n"
+           "DURATION:PT1H\r\nRRULE:FREQ=WEEKLY;COUNT=3\r\n"
+           "RRULE:FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=30;COUNT=1\r\n"
+           "END:VEVENT\r\n",
+           lambda s, e, r: seen.append(s) or False, lambda _start: False)
+    assert seen == []
+    assert "unsatisfiable recurrence rule 'FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=30;COUNT=1'" in caplog.text
+
+
 def test_scan_limited_keeps_an_outer_limit(fake_clock):
     # Each step fits the 2 s budget, but the second one passes the outer limit.
     with radicale_filter.rrule_scan_limit(0.5):

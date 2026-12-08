@@ -55,6 +55,7 @@
 * Fix: the check for recurrence rules that never match also covers a `VTODO` without `DTSTART`, whose rules vobject starts at `DUE`, on `PUT` and `REPORT`; such a rule used to be scanned until the scan budget ran out
 * Fix: the check for recurrence rules that never match failed with a bare "bad month number" error on a `BYMONTH` value outside 1 to 12, which dateutil accepts and never matches, or accepted it when a valid month came first; it now ignores such values, so `BYMONTH=13` never matches (`PUT` rejects it, `REPORT` skips it with a warning) and `BYMONTH=13,1` matches January
 * Fix: `PUT` also checks the `EXRULE` lines of a component without `RRULE`, and rejects such an item when a line has date parts that never match ("never matches") or when dateutil does not reach its first occurrence within the scan budget ("takes too long to expand"); since the scan budget, a `REPORT` with a time range used to leave such an item out (such an item already in storage is skipped when it is loaded)
+* Fix: the `REPORT` check for recurrence rules that never match stops after about 2 s of CPU time per component and leaves the remaining `RRULE` lines to the scan budget; it used to probe every line however many there were. A line the check cannot evaluate (e.g. with `DTSTART` after the year 9599) is now expanded within the scan budget instead of failing the `REPORT`
 
 ## 3.9.2
 * Fix: [server] report an inactive SSL protocol before assigning version 0
