@@ -53,6 +53,7 @@
 * Improve: the `PUT` check of `[server] max_vevent_rrule_occurrence` stops counting occurrences one past the limit, so a rule that passes the `UNTIL` estimate but has far more occurrences (e.g. with `BYHOUR` or `BYMINUTE`) is rejected without enumerating all of them; the message reports the limit + 1 instead of the full count
 * Fix: `PUT` also checks the second and later `RRULE` lines and the `EXRULE` lines of a component with an `RRULE` for date parts that never match, not only the first `RRULE`, and rejects an item with such a line ("never matches"), also when dateutil scans that line within the scan budget (e.g. `FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=30`), which used to be accepted (such an item already in storage is skipped when it is loaded); these checks stop after about 2 s of CPU time per component and leave the remaining lines to the scan budget
 * Fix: the check for recurrence rules that never match also covers a `VTODO` without `DTSTART`, whose rules vobject starts at `DUE`, on `PUT` and `REPORT`; such a rule used to be scanned until the scan budget ran out
+* Fix: the check for recurrence rules that never match failed with a bare "bad month number" error on a `BYMONTH` value outside 1 to 12, which dateutil accepts and never matches, or accepted it when a valid month came first; it now ignores such values, so `BYMONTH=13` never matches (`PUT` rejects it, `REPORT` skips it with a warning) and `BYMONTH=13,1` matches January
 
 ## 3.9.2
 * Fix: [server] report an inactive SSL protocol before assigning version 0

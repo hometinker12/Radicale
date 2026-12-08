@@ -65,6 +65,10 @@ def _visit(body, range_fn, infinity_fn):
     ("FREQ=YEARLY;BYWEEKNO=-53;BYMONTH=1;BYMONTHDAY=7;COUNT=1", datetime.date(2025, 1, 1)),
     # January 1 is never in the second-to-last ISO week.
     ("FREQ=YEARLY;BYWEEKNO=-2;BYMONTH=1;BYMONTHDAY=1;COUNT=1", datetime.date(2025, 1, 1)),
+    # dateutil accepts a month outside 1..12 and never matches it.
+    ("FREQ=YEARLY;BYMONTH=13", datetime.date(2025, 1, 1)),
+    ("FREQ=YEARLY;BYMONTH=0", datetime.date(2025, 1, 1)),
+    ("FREQ=YEARLY;BYMONTH=-1", datetime.date(2025, 1, 1)),
 ])
 def test_probe_rejects_unsatisfiable_rules(rrule, dtstart):
     assert not probe_rrule_satisfiable(rrule, dtstart)
@@ -90,6 +94,8 @@ def test_probe_rejects_unsatisfiable_rules(rrule, dtstart):
     ("FREQ=YEARLY;BYWEEKNO=-1;BYMONTH=1;BYMONTHDAY=3", datetime.date(2025, 1, 1)),
     # -53 exists only in 53-week years, as their week 1.
     ("FREQ=YEARLY;BYWEEKNO=-53;BYMONTH=1;BYMONTHDAY=4", datetime.date(2025, 1, 1)),
+    # dateutil matches the months within 1..12, whatever their order.
+    ("FREQ=YEARLY;BYMONTH=13,1", datetime.date(2025, 1, 1)),
 ])
 def test_probe_accepts_satisfiable_rules(rrule, dtstart):
     assert probe_rrule_satisfiable(rrule, dtstart)
@@ -200,6 +206,17 @@ def test_report_of_vtodo_without_dtstart_is_probed_from_due(caplog):
                       lambda _start: False)
     assert seen == []
     assert "unsatisfiable recurrence rule" in caplog.text
+
+
+def test_put_of_out_of_range_bymonth_is_rejected():
+    # An EXRULE line, which PUT used to accept.
+    text = vobject.readOne(_ics(
+        "BEGIN:VEVENT\r\nUID:month@example.com\r\n"
+        "DTSTAMP:20250101T000000Z\r\nDTSTART:20250101T100000Z\r\n"
+        "DURATION:PT1H\r\nRRULE:FREQ=WEEKLY;COUNT=3\r\nEXRULE:FREQ=YEARLY;BYMONTH=13\r\n"
+        "END:VEVENT\r\n"))
+    with pytest.raises(ValueError, match="'month@example.com' never matches"):
+        check_and_sanitize_items([text], max_vevent_rrule_occurrence=50000, tag="VCALENDAR")
 
 
 @pytest.mark.parametrize("line", [
