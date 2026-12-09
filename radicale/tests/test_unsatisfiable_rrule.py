@@ -340,6 +340,39 @@ def test_put_count_runs_to_the_end_without_a_limit(monkeypatch):
         check_and_sanitize_items([text], max_vevent_rrule_occurrence=0, tag="VCALENDAR")
 
 
+@pytest.mark.parametrize("limit", [10000, 0])
+def test_put_of_infinite_later_line_is_not_counted(monkeypatch, limit):
+    # Without a refill, counting the infinite set would run out of time
+    # with the limit 0 (and never end with it).
+    monkeypatch.setattr(radicale_filter, "RRULE_SCAN_SECONDS", 0.5)
+    monkeypatch.setattr(radicale_filter, "RRULE_SCAN_PER_OCCURRENCE", 0)
+    text = vobject.readOne(_ics(
+        "BEGIN:VEVENT\r\nUID:mixed@example.com\r\n"
+        "DTSTAMP:20250101T000000Z\r\nDTSTART:20250101T100000Z\r\n"
+        "DURATION:PT1H\r\nRRULE:FREQ=WEEKLY;COUNT=1\r\nRRULE:FREQ=SECONDLY\r\n"
+        "END:VEVENT\r\n"))
+    check_and_sanitize_items([text], max_vevent_rrule_occurrence=limit, tag="VCALENDAR")
+
+
+@pytest.mark.parametrize("lines", [
+    # dateutil reads the parts in any case and order, so these sets are finite.
+    "RRULE:FREQ=WEEKLY;COUNT=1\r\nRRULE:FREQ=MINUTELY;count=20000\r\n",
+    "RRULE:FREQ=WEEKLY;COUNT=1\r\nRRULE:COUNT=20000;FREQ=MINUTELY\r\n",
+    "RRULE:FREQ=WEEKLY;COUNT=1\r\nRRULE:UNTIL=20290101T000000Z;FREQ=MINUTELY\r\n",
+    # The first line too (its UNTIL estimate is 31 days, its count 44641).
+    "RRULE:FREQ=DAILY;until=20250201T000000Z;BYHOUR=%s;BYMINUTE=%s\r\n"
+    % (",".join(str(h) for h in range(24)), ",".join(str(m) for m in range(60))),
+])
+def test_put_of_finite_line_is_counted(lines):
+    text = vobject.readOne(_ics(
+        "BEGIN:VEVENT\r\nUID:lower@example.com\r\n"
+        "DTSTAMP:20250101T000000Z\r\nDTSTART:20250101T100000Z\r\n"
+        "DURATION:PT1H\r\n" + lines +
+        "END:VEVENT\r\n"))
+    with pytest.raises(ValueError, match="'lower@example.com': 10001 \\(limit: 10000\\)"):
+        check_and_sanitize_items([text], max_vevent_rrule_occurrence=10000, tag="VCALENDAR")
+
+
 def test_put_of_infinite_rule_without_start_passes():
     # vobject builds no rule set without DTSTART (or DUE): nothing to expand.
     text = vobject.readOne(_ics(
