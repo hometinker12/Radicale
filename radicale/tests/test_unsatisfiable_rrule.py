@@ -27,7 +27,9 @@ import vobject
 from radicale.app import report as radicale_report
 from radicale.item import Item, check_and_sanitize_items
 from radicale.item import filter as radicale_filter
+from radicale.item import read_components
 from radicale.item.filter import probe_rrule_satisfiable, visit_time_ranges
+from radicale.tests import BaseTest
 
 
 def _ics(event_body: str) -> str:
@@ -655,3 +657,237 @@ def test_scan_limit_skips_timezone_rules():
         with pytest.raises(radicale_filter.RruleScanLimit):
             list(dateutil.rrule.rrule(dateutil.rrule.DAILY, count=3, dtstart=start))
     assert datetime.datetime(2031, 1, 1, tzinfo=tz).utcoffset() == datetime.timedelta(hours=1)
+
+
+# --- VTIMEZONE rules on PUT ---------------------------------------------------
+
+def _vtimezone(tzid, parts):
+    """A VTIMEZONE with a STANDARD part per (DTSTART, RRULE) in ``parts``."""
+    return ("BEGIN:VTIMEZONE\r\nTZID:%s\r\n" % tzid +
+            "".join("BEGIN:STANDARD\r\nDTSTART:%s\r\nRRULE:%s\r\n"
+                    "TZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\nEND:STANDARD\r\n"
+                    % part for part in parts) +
+            "END:VTIMEZONE\r\n")
+
+
+def _zone(tzid, parts, more=()):
+    """A VCALENDAR with the zone ``tzid``, the zones ``more`` as (TZID,
+    parts), and an event in the first."""
+    return _ics(
+        _vtimezone(tzid, parts) + "".join(_vtimezone(*zone) for zone in more) +
+        "BEGIN:VEVENT\r\nUID:zone@example.com\r\nDTSTAMP:20250101T000000Z\r\n"
+        "DTSTART;TZID=%s:20250101T100000\r\nDURATION:PT1H\r\nEND:VEVENT\r\n"
+        % tzid)
+
+
+_EUROPE = [("19810329T020000", "FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU"),
+           ("19961027T030000", "FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU")]
+_UNITED_STATES = [("20070311T020000", "FREQ=YEARLY;BYMONTH=3;BYDAY=2SU"),
+                  ("20071104T020000", "FREQ=YEARLY;BYMONTH=11;BYDAY=1SU")]
+_OUTLOOK = [("16010325T020000", "FREQ=YEARLY;BYDAY=-1SU;BYMONTH=3"),
+            ("16011028T030000", "FREQ=YEARLY;BYDAY=-1SU;BYMONTH=10")]
+
+
+@pytest.mark.parametrize("parts", [
+    # as vzic writes the second Sunday of March
+    [("19870405T020000", "FREQ=YEARLY;BYMONTH=4;BYMONTHDAY=1,2,3,4,5,6,7;BYDAY=SU"),
+     ("19871025T020000", "FREQ=YEARLY;BYMONTH=10;BYMONTHDAY=-7,-6,-5,-4,-3,-2,-1;BYDAY=SU")],
+    # the last Sunday with BYSETPOS
+    [("19810329T020000", "FREQ=YEARLY;BYMONTH=3;BYDAY=SU;BYSETPOS=-1"),
+     ("19961027T030000", "FREQ=YEARLY;BYMONTH=10;BYDAY=SU;BYSETPOS=-1")],
+])
+def test_timezone_with_real_rules_is_accepted(parts):
+    tzid = "Radicale/Test-Real-%s" % parts[0][0]
+    components = read_components(_zone(tzid, parts), check_timezones=True)
+    # read as with vobject.readComponents: the zone is in use
+    assert components[0].vevent.dtstart.value.tzinfo is not None
+
+
+def test_timezones_are_limited_one_by_one():
+    # A calendar with many real zones (Berlin and London, New York and Los
+    # Angeles, and three as Outlook writes them).
+    read_components(_zone("Radicale/Test-Many-0", _EUROPE, [
+        ("Radicale/Test-Many-1", _EUROPE), ("Radicale/Test-Many-2", _UNITED_STATES),
+        ("Radicale/Test-Many-3", _UNITED_STATES), ("Radicale/Test-Many-4", _OUTLOOK),
+        ("Radicale/Test-Many-5", _OUTLOOK), ("Radicale/Test-Many-6", _OUTLOOK)]), check_timezones=True)
+
+
+# one per line: vobject before 0.9.12 keeps only the first value of a line
+_RDATES = "\r\nRDATE:".join("%04d%02d01T030000" % (1997 + i // 12, i % 12 + 1) for i in range(45))
+
+
+@pytest.mark.parametrize("dtstart,rule,message", [
+    ("19961027T030000", "FREQ=SECONDLY", "Unsupported recurrence rule"),
+    ("19961027T030000", "FREQ=MONTHLY;BYMONTH=10;BYDAY=-1SU", "Unsupported recurrence rule"),
+    ("19961027T030000", "FREQ=YEARLY;INTERVAL=2;BYMONTH=10;BYDAY=-1SU", "Unsupported recurrence rule"),
+    ("19961027T030000", "FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU;BYHOUR=1,2", "Unsupported recurrence rule"),
+    ("19961027T030000", "FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU;BYMINUTE=1,2", "Unsupported recurrence rule"),
+    ("19961027T030000", "FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU;BYSECOND=1,2", "Unsupported recurrence rule"),
+    # each year would cost dateutil more to scan than for a real zone
+    ("19961027T030000", "FREQ=YEARLY;BYMONTH=10,11;BYDAY=-1SU", "Unsupported recurrence rule"),
+    ("19961027T030000", "FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU,-1SA", "Unsupported recurrence rule"),
+    ("19961027T030000", "FREQ=YEARLY;BYMONTH=10;BYDAY=SU;BYMONTHDAY=1,2,3,4,5,6,7,-1", "Unsupported recurrence rule"),
+    ("19961027T030000", "FREQ=YEARLY;BYMONTH=10;BYDAY=SU;BYSETPOS=1,-1", "Unsupported recurrence rule"),
+    ("19961027T030000", "FREQ=YEARLY;BYMONTHDAY=1,2,3,4,5,6,7;BYSETPOS=1", "Unsupported recurrence rule"),
+    ("19961027T030000", "FREQ=YEARLY;BYWEEKNO=43;BYDAY=SU", "Unsupported recurrence rule"),
+    ("19961027T030000", "FREQ=YEARLY;BYYEARDAY=300", "Unsupported recurrence rule"),
+    ("19961027T030000", "FREQ=YEARLY;BYEASTER=0", "Unsupported recurrence rule"),
+    # dateutil adds the RDATE lines to the rule
+    ("19961027T030000", "FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\r\nRDATE:" + _RDATES,
+     "more than 15 transitions in 10 years"),
+    # the 10 years start at DTSTART, also with an earlier RDATE
+    ("16010101T030000", "FREQ=YEARLY;BYMONTH=10;BYMONTHDAY=1,2,3,4,5\r\nRDATE:00010101T000000",
+     "more than 15 transitions in 10 years"),
+])
+def test_timezone_with_dense_rule_is_rejected(dtstart, rule, message):
+    tzid = "Radicale/Test-Dense-%s-%d" % (rule.split("\r\n")[0], len(rule))
+    with pytest.raises(ValueError, match=message):
+        read_components(_zone(tzid, [(dtstart, rule)]), check_timezones=True)
+    # vobject before 0.9.12 did not keep the zone for the items read later
+    assert vobject.icalendar.getTzid(tzid, False) is None
+
+
+def test_timezone_rule_that_scans_too_long_is_rejected(monkeypatch):
+    monkeypatch.setattr(radicale_filter, "RRULE_SCAN_SECONDS", 0.01)
+    with pytest.raises(ValueError, match="take too long to expand"):
+        read_components(_zone("Radicale/Test-Slow", [("19961027T030000", "FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=30")]),
+                        check_timezones=True)
+
+
+@pytest.mark.parametrize("dtstart,until", [
+    ("16010101T030000", ""),
+    # dateutil takes the last DTSTART line of a part
+    ("99990101T000000\r\nDTSTART:16010101T030000", ""),
+    # and reads UNTIL as it parses it
+    ("16010101T030000", ";UNTIL=0001JAN9999"),
+])
+def test_timezone_rules_spanning_too_many_years_are_rejected(dtstart, until):
+    # Each part passes, but dateutil would expand all 3 from 1601 to
+    # convert a time (2 * 8398 years are within the limit).
+    parts = [(dtstart, "FREQ=YEARLY;BYMONTH=%d;BYMONTHDAY=1%s" % (month, until)) for month in range(1, 4)]
+    with pytest.raises(ValueError, match="span more than 20000 years together"):
+        read_components(_zone("Radicale/Test-Span-%d%s" % (len(dtstart), until), parts), check_timezones=True)
+
+
+def test_timezone_rules_span_the_years_up_to_their_until():
+    parts = [("16010101T030000", "FREQ=YEARLY;BYMONTH=%d;BYMONTHDAY=1;UNTIL=30000101T000000" % month)
+             for month in range(1, 13)]
+    read_components(_zone("Radicale/Test-Span-Until", parts), check_timezones=True)
+
+
+@pytest.mark.parametrize("dtstart", [
+    "16001231T030000",
+    # dateutil takes the last DTSTART line of a part
+    "19961027T030000\r\nDTSTART:00010101T030000",
+])
+def test_timezone_rule_starting_before_1601_is_rejected(dtstart):
+    # vobject converts the times up to 2020 when it reads the zone
+    with pytest.raises(ValueError, match="start before 1601"):
+        read_components(_zone("Radicale/Test-Early-%d" % len(dtstart), [(dtstart, "FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU")]),
+                        check_timezones=True)
+
+
+def test_timezone_rule_starting_near_the_year_9999_is_accepted():
+    read_components(_zone("Radicale/Test-Late", [("99950101T030000", "FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU"),
+                                                 ("99950101T020000", "FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU")]),
+                    check_timezones=True)
+
+
+@pytest.mark.parametrize("rdates,accepted", [(4, True), (5, False)])
+def test_timezone_transitions_are_counted_for_10_years(rdates, accepted):
+    # 11 from the rule up to 3660 days after DTSTART, and 4 or 5 RDATEs
+    rule = "FREQ=YEARLY;BYMONTH=1;BYMONTHDAY=1" + "".join("\r\nRDATE:%d0701T030000" % (1997 + i) for i in range(rdates))
+    text = _zone("Radicale/Test-Window-%d" % rdates, [("19970101T030000", rule)])
+    if accepted:
+        read_components(text, check_timezones=True)
+    else:
+        with pytest.raises(ValueError, match="more than 15 transitions in 10 years"):
+            read_components(text, check_timezones=True)
+
+
+def test_timezone_scan_budget_is_shared(monkeypatch):
+    # All the zones of a body, also in several VCALENDARs, share one budget.
+    budgets = []
+    scan_limited = radicale_filter.scan_limited
+
+    def counted(expand):
+        budgets.append(expand)
+        return scan_limited(expand)
+    monkeypatch.setattr(radicale_filter, "scan_limited", counted)
+    read_components(_zone("Radicale/Test-Shared-0", _EUROPE, [("Radicale/Test-Shared-1", _UNITED_STATES)]) +
+                    _zone("Radicale/Test-Shared-2", _OUTLOOK), check_timezones=True)
+    assert len(budgets) == 1
+
+
+def _slow_clock(monkeypatch, step=0.001):
+    """Make the CPU time of the scan budget advance ``step`` whenever it is
+    read: twice for each transition found, and once for each year dateutil
+    scans for each rule."""
+    clock = [0.0]
+
+    def thread_time():
+        clock[0] += step
+        return clock[0]
+    monkeypatch.setattr(radicale_filter, "_thread_time", thread_time)
+
+
+def test_timezone_repeated_in_a_body_is_checked_once(monkeypatch):
+    # Checking a copy of the zone reads the clock about 70 times and earns
+    # 4.4 ms back, so 200 copies would use up the budget (2 s).
+    _slow_clock(monkeypatch)
+    read_components(_zone("Radicale/Test-Copy-0", _EUROPE, [("Radicale/Test-Copy-%d" % i, _EUROPE) for i in range(1, 200)]),
+                    check_timezones=True)
+
+
+def test_timezone_with_parts_that_end_at_their_until_is_checked_once(monkeypatch):
+    # as vobject writes America/New_York and Europe/Berlin from 1970: a part
+    # that ends in 1973, and one whose UNTIL (in UTC) is before its DTSTART
+    _slow_clock(monkeypatch)
+    parts = [("19730429T020000", "FREQ=YEARLY;BYMONTH=4;BYDAY=-1SU;UNTIL=19730429T070000Z"),
+             ("19800406T020000", "FREQ=YEARLY;BYDAY=1SU;BYMONTH=4;UNTIL=19800406T010000Z"), _EUROPE[1]]
+    read_components(_zone("Radicale/Test-Until-0", parts, [("Radicale/Test-Until-%d" % i, parts) for i in range(1, 200)]),
+                    check_timezones=True)
+
+
+@pytest.mark.parametrize("parts", [
+    # April has no 31st, and dateutil checks UNTIL only against occurrences
+    [("99000101T030000", "FREQ=YEARLY;BYMONTH=4;BYMONTHDAY=31;UNTIL=99010101T000000"), _EUROPE[0]],
+    # also as a second rule of a part with transitions
+    [("99000101T030000", "FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\r\nRRULE:FREQ=YEARLY;BYMONTH=4;BYMONTHDAY=31")],
+])
+def test_timezone_with_a_rule_without_transitions_is_checked_for_each_copy(parts, monkeypatch):
+    # dateutil scans the 100 years to 9999 for it whenever the zone is
+    # read, about 0.1 s on the clock for each copy.
+    _slow_clock(monkeypatch)
+    tzid = "Radicale/Test-Never-%d-%d" % (len(parts), len(parts[0][1]))
+    read_components(_zone(tzid, parts), check_timezones=True)
+    with pytest.raises(ValueError, match="take too long to expand"):
+        read_components(_zone(tzid + "-0", parts, [(tzid + "-%d" % i, parts) for i in range(1, 31)]),
+                        check_timezones=True)
+
+
+def test_timezone_copy_is_scanned_in_the_years_checked(monkeypatch):
+    # With 20 us per read, a transition earns 0.14 ms net, and a year
+    # scanned costs 0.02 ms: up to 9999 the transitions of the first rule
+    # would earn back the 1000 years dateutil scans for the second rule for
+    # each copy, in the 10 years checked they do not.
+    _slow_clock(monkeypatch, step=0.00002)
+    monkeypatch.setattr(radicale_filter, "RRULE_SCAN_SECONDS", 0.1)
+    parts = [("90000101T030000", "FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\r\nRRULE:FREQ=YEARLY;BYMONTH=4;BYMONTHDAY=31")]
+    with pytest.raises(ValueError, match="take too long to expand"):
+        read_components(_zone("Radicale/Test-Rescan-0", parts, [("Radicale/Test-Rescan-%d" % i, parts) for i in range(1, 30)]),
+                        check_timezones=True)
+
+
+class TestTimezonePut(BaseTest):
+
+    def test_put_of_dense_timezone_is_rejected(self) -> None:
+        self.configure({"auth": {"type": "none"}, "server": {"delay_on_error": 0}})
+        self.mkcalendar("/user/calendar.ics/", login="user:")
+        # With two parts dateutil expands the rules to convert a time; the
+        # SECONDLY one starts 10 hours before the event, so that is quick.
+        self.put("/user/calendar.ics/zone.ics",
+                 _zone("Radicale/Test-Put", [("20250101T000000", "FREQ=SECONDLY"),
+                                             ("19810329T020000", "FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU")]),
+                 check=400, login="user:")
+        assert vobject.icalendar.getTzid("Radicale/Test-Put", False) is None

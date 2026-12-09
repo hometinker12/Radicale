@@ -221,7 +221,7 @@ class ApplicationPartPut(ApplicationBase):
         content_type = environ.get("CONTENT_TYPE", "").split(";",
                                                              maxsplit=1)[0]
         try:
-            vobject_items = radicale_item.read_components(content or "")
+            vobject_items = radicale_item.read_components(content or "", check_timezones=True)
         except Exception as e:
             logger.warning(
                 "Bad PUT request on %r (read_components using vobject): %s", path, e, exc_info=True)

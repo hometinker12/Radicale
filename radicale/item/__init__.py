@@ -33,9 +33,10 @@ import os
 import re
 from hashlib import sha256
 from itertools import chain, islice
-from typing import (Any, Callable, List, MutableMapping, Optional, Sequence,
-                    Tuple, Union)
+from typing import (Any, Callable, Iterator, List, MutableMapping, Optional,
+                    Sequence, Tuple, Union)
 
+import dateutil.rrule
 import vobject
 
 import radicale.item as radicale_item
@@ -65,8 +66,112 @@ RRULE_FREQUENCIES_TO_INTERVAL: dict[str, float] = {
                                   "SECONDLY": 1,
                                   }
 
+# Recurrence rules of a VTIMEZONE: the first year they may start in (as
+# Outlook's), how many transitions each STANDARD or DAYLIGHT part may have
+# in the years after its DTSTART, and how many years the rules of a zone may
+# span together
+TIMEZONE_RRULE_FIRST_YEAR: int = 1601
+TIMEZONE_RRULE_YEARS: int = 10
+TIMEZONE_RRULE_OCCURRENCES: int = 15
+TIMEZONE_RRULE_SPAN: int = 20000
 
-def read_components(s: str) -> List[vobject.base.Component]:
+
+def _timezone_transitions(components: Sequence[vobject.base.Component]) -> Iterator[datetime.datetime]:
+    """Check the recurrence rules of the VTIMEZONE components of
+    ``components`` (see ``check_timezone_rules``), yielding the transitions
+    in the years checked."""
+    checked: dict = {}
+    for component in components:
+        for vtimezone in component.contents.get("vtimezone", []):
+            tzid = getattr(getattr(vtimezone, "tzid", None), "value", None)
+            # the lines vobject passes to dateutil's tzical, which passes them to rrulestr
+            parts = [(part, "".join(line.serialize(validate=False) for line in part.lines()
+                                    if line.name.lower() in ("dtstart", "rrule", "rdate")))
+                     for part in vtimezone.components() if "rrule" in part.contents]
+            key = tuple(lines for _, lines in parts)
+            if key in checked:
+                # a copy: dateutil scans the parts that need it again whenever it is read
+                for rules, window_end in checked[key]:
+                    for transition in rules:
+                        if transition > window_end:
+                            break
+                        yield transition
+                continue
+            span = 0
+            rescan = []
+            for part, lines in parts:
+                rules = dateutil.rrule.rrulestr(lines, compatible=True, ignoretz=True)
+                # check the rules as dateutil reads them (e.g. it takes the last DTSTART line)
+                for rule in getattr(rules, "_rrule"):
+                    # the parts real zones use, so that each year costs dateutil about as much to scan
+                    if (rule._freq != dateutil.rrule.YEARLY or rule._interval != 1 or
+                            rule._byweekno or rule._byyearday or rule._byeaster or
+                            len(rule._bysetpos or ()) > (1 if rule._bymonth else 0) or
+                            len(rule._bymonthday or ()) + len(rule._bynmonthday or ()) > 7 or
+                            len(rule._byweekday or ()) + len(rule._bynweekday or ()) > 1 or
+                            any(len(values or ()) > 1 for values in (rule._bymonth, rule._byhour, rule._byminute, rule._bysecond))):
+                        raise ValueError("Unsupported recurrence rule %r in VTIMEZONE %r: it must be YEARLY with INTERVAL 1, "
+                                         "with at most seven BYMONTHDAY values, at most one BYMONTH, BYDAY, BYHOUR, "
+                                         "BYMINUTE and BYSECOND value, at most one BYSETPOS value with BYMONTH, "
+                                         "and no other BY part" % ([line.value for line in part.contents["rrule"]], tzid))
+                    if rule._dtstart.year < TIMEZONE_RRULE_FIRST_YEAR:
+                        raise ValueError("Recurrence rules in VTIMEZONE %r start before %d"
+                                         % (tzid, TIMEZONE_RRULE_FIRST_YEAR))
+                    span += max(0, (rule._until.year if rule._until else 9999) - rule._dtstart.year)
+                    if span > TIMEZONE_RRULE_SPAN:
+                        raise ValueError("Recurrence rules in VTIMEZONE %r span more than %d years together "
+                                         "(from DTSTART to UNTIL or the year 9999)" % (tzid, TIMEZONE_RRULE_SPAN))
+                # transitions before DTSTART (RDATE lines) count too
+                dtstart = getattr(rules, "_rrule")[0]._dtstart
+                window_end = dtstart + min(datetime.timedelta(days=366 * TIMEZONE_RRULE_YEARS),
+                                           datetime.datetime.max - dtstart)
+                for count, transition in enumerate(rules):
+                    if transition > window_end:
+                        break
+                    if count >= TIMEZONE_RRULE_OCCURRENCES:
+                        raise ValueError("Recurrence rules in VTIMEZONE %r have more than %d transitions in %d years"
+                                         % (tzid, TIMEZONE_RRULE_OCCURRENCES, TIMEZONE_RRULE_YEARS))
+                    yield transition
+                # dateutil checks UNTIL and COUNT only against occurrences, so for a rule that has none
+                # it may have scanned up to the year 9999, and does so whenever the zone is read
+                if any(rule._len == 0 for rule in getattr(rules, "_rrule")):
+                    rescan.append((rules, window_end))
+            checked[key] = rescan
+
+
+def check_timezone_rules(components: Sequence[vobject.base.Component]) -> None:
+    """Check the recurrence rules of the VTIMEZONE components of
+    ``components``, read without ``transform``.
+
+    To convert a time of a zone, dateutil expands the rules of all its
+    STANDARD and DAYLIGHT parts from their DTSTART up to that time, without
+    the scan budget (see ``filter._install_rrule_scan_limit``); vobject
+    converts times up to 2020 itself when it reads a zone, and before
+    0.9.12 shares the zone by TZID with the items read later. So, as
+    dateutil reads them, each rule must be YEARLY with INTERVAL 1, use only
+    the parts real zones use (at most seven BYMONTHDAY values, at most one
+    BYMONTH, BYDAY, BYHOUR, BYMINUTE and BYSECOND value, at most one
+    BYSETPOS value with BYMONTH) and start in TIMEZONE_RRULE_FIRST_YEAR or
+    later; each part may have at most
+    TIMEZONE_RRULE_OCCURRENCES transitions up to TIMEZONE_RRULE_YEARS years
+    after its DTSTART, which dateutil must find within one scan budget for
+    all the zones (see ``filter.scan_limited``); and the rules of a zone may
+    span at most TIMEZONE_RRULE_SPAN years together, each from its DTSTART
+    to its UNTIL or the year 9999. A zone is checked once however often it
+    is repeated, but a part with a rule that has no transitions at all is
+    scanned again for each copy: dateutil checks UNTIL and COUNT only
+    against transitions, so it may scan for one up to the year 9999
+    whenever the zone is read.
+
+    """
+    try:
+        for _ in radicale_filter.scan_limited(lambda: _timezone_transitions(components)):
+            pass
+    except radicale_filter.RruleScanLimit as e:
+        raise ValueError("Recurrence rules in the VTIMEZONE components take too long to expand") from e
+
+
+def read_components(s: str, check_timezones: bool = False) -> List[vobject.base.Component]:
     """Wrapper for vobject.readComponents"""
     # Workaround for bug in InfCloud
     # PHOTO is a data URI
@@ -84,6 +189,13 @@ def read_components(s: str) -> List[vobject.base.Component]:
     # Delete trailing space on TZID and TZNAME (Microsoft Outlook bug)
     s = re.sub(r'(TZID|TZNAME)(:[^\r\n]+) (\r?\n)', r"\1\2\3", s)  # fix VTIMEZONE
     s = re.sub(r'(TZID=[^:]+) (:)', r"\1\2", s)  # fix DTSTART/DTEND
+    if check_timezones:
+        # check the time zones before vobject turns them into tzinfo objects (which it shares by TZID before 0.9.12)
+        components = list(vobject.readComponents(s, allowQP=True, transform=False))
+        check_timezone_rules(components)
+        for component in components:
+            component.transformChildrenToNative()
+        return components
     return list(vobject.readComponents(s, allowQP=True))
 
 
