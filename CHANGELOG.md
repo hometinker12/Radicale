@@ -55,6 +55,7 @@
 * Fix: the check for recurrence rules that never match also covers a `VTODO` without `DTSTART`, whose rules start at `DUE`
 * Fix: the check for recurrence rules that never match ignores a `BYMONTH` value outside 1 to 12, as dateutil does, instead of failing with "bad month number"
 * Fix: `PUT` also checks the `EXRULE` lines of a component without `RRULE`
+* Fix: the `REPORT` check for recurrence rules that never match starts no probe after about 2 s of CPU time per component, and leaves a line it cannot check to the expansion instead of failing the `REPORT`
 
 ## 3.9.2
 * Fix: [server] report an inactive SSL protocol before assigning version 0

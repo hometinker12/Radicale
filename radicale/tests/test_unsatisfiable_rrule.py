@@ -367,3 +367,18 @@ def test_put_of_exrule_without_rrule(exrule, message):
     else:
         with pytest.raises(ValueError, match=message):
             _put(vobject_item)
+
+
+def test_report_probes_stop_after_the_budget(probed):
+    seen = _starts(_event("RRULE:FREQ=WEEKLY;COUNT=3", "RRULE:FREQ=WEEKLY;COUNT=2",
+                          "RRULE:FREQ=WEEKLY;COUNT=1"))
+    # The second probe used up the 2 s budget; the scan budget bounds the third line.
+    assert len(probed) == 2
+    assert len(seen) == 3
+
+
+def test_report_leaves_a_line_the_probe_raises_on_to_dateutil():
+    # From DTSTART in 9700 the probe runs past the year 9999.
+    assert len(_starts(_event("RRULE:FREQ=WEEKLY;COUNT=3",
+                              "RRULE:FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=30",
+                              dtstart="97000101T100000Z"))) == 3
