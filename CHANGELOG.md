@@ -56,6 +56,7 @@
 * Fix: the check for recurrence rules that never match ignores a `BYMONTH` value outside 1 to 12, as dateutil does, instead of failing with "bad month number"
 * Fix: `PUT` also checks the `EXRULE` lines of a component without `RRULE`
 * Fix: the `REPORT` check for recurrence rules that never match starts no probe after about 2 s of CPU time per component, and leaves a line it cannot check to the expansion instead of failing the `REPORT`
+* Fix: `PUT` treats the recurrence rules of a component as infinite if any `RRULE` line has neither `COUNT` nor `UNTIL`, not only the first, and finds these parts in any case and position
 
 ## 3.9.2
 * Fix: [server] report an inactive SSL protocol before assigning version 0

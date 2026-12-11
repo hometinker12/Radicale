@@ -382,3 +382,15 @@ def test_report_leaves_a_line_the_probe_raises_on_to_dateutil():
     assert len(_starts(_event("RRULE:FREQ=WEEKLY;COUNT=3",
                               "RRULE:FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=30",
                               dtstart="97000101T100000Z"))) == 3
+
+
+# --- the rule set is infinite if any RRULE line is --------------------------
+
+def test_put_of_infinite_later_line_is_not_counted():
+    _put(_event("RRULE:FREQ=WEEKLY;COUNT=1", "RRULE:FREQ=SECONDLY"))
+
+
+def test_put_of_finite_later_line_is_counted():
+    # dateutil reads the parts in any case and order, so this set is finite.
+    with pytest.raises(ValueError, match=r": 10001 \(limit: 10000\)"):
+        _put(_event("RRULE:FREQ=WEEKLY;COUNT=1", "RRULE:count=20000;FREQ=MINUTELY"))
