@@ -24,12 +24,15 @@ import calendar
 import logging
 import math
 import sys
+import threading
+import time
 import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta, timezone
 from itertools import chain
 from typing import (Callable, Iterable, Iterator, List, Optional, Sequence,
                     Tuple, Union)
 
+import dateutil.rrule
 import vobject
 
 from radicale import item, xmlutils
@@ -108,6 +111,102 @@ def _capped_iter(iterable: Iterable[date], limit: int) -> Iterator[date]:
                 "enumeration of recurrence rule", limit)
             return
         yield value
+
+
+# CPU time budget of dateutil for expanding a set of recurrence rules, which
+# each occurrence found tops up by RRULE_SCAN_PER_OCCURRENCE (up to the full
+# budget): dateutil checks COUNT and UNTIL only on a match, so a rule that
+# rarely or never matches is otherwise scanned up to the year 9999.
+RRULE_SCAN_SECONDS: float = 2.0
+RRULE_SCAN_PER_OCCURRENCE: float = 0.0002
+
+
+class RruleScanLimit(ValueError):
+    """dateutil took too long to expand a recurrence rule."""
+
+
+_rrule_scan = threading.local()
+# time.thread_time is missing where the OS has no per-thread CPU clock
+_thread_time = getattr(time, "thread_time", time.monotonic)
+
+
+def _install_rrule_scan_limit() -> None:
+    # dateutil calls the _iterinfo.*dayset methods once per scanned period.
+    # dateutil.tz fills the cache of a VTIMEZONE rule under a lock from one
+    # shared generator, which therefore runs without the limit.
+    info = getattr(dateutil.rrule, "_iterinfo", None)
+    base = getattr(dateutil.rrule, "rrulebase", None)
+    names = ("ydayset", "mdayset", "wdayset", "ddayset")
+    if (info is None or not all(hasattr(info, name) for name in names) or
+            not hasattr(base, "_invalidate_cache")):
+        logger.warning("item/filter: python-dateutil internals changed, "
+                       "recurrence rule scans are not time-limited")
+        return
+    for name in names:
+        def dayset(self, year, month, day, _original=getattr(info, name)):
+            deadline = getattr(_rrule_scan, "deadline", None)
+            if deadline is not None and _thread_time() > deadline:
+                raise RruleScanLimit("recurrence rule takes too long to expand")
+            return _original(self, year, month, day)
+        setattr(info, name, dayset)
+
+    def invalidate_cache(self, _original=getattr(base, "_invalidate_cache")):
+        _original(self)
+        if getattr(self, "_cache_gen", None) is not None:
+            self._cache_gen = _without_scan_limit(self._cache_gen)
+    setattr(base, "_invalidate_cache", invalidate_cache)
+
+
+def _next_before(iterator: Iterator[date], deadline: Optional[float]) -> date:
+    outer = getattr(_rrule_scan, "deadline", None)
+    _rrule_scan.deadline = deadline
+    try:
+        return next(iterator)
+    finally:
+        _rrule_scan.deadline = outer
+
+
+def _without_scan_limit(iterator: Iterator[date]) -> Iterator[date]:
+    while True:
+        try:
+            value = _next_before(iterator, None)
+        except StopIteration:
+            return
+        yield value
+
+
+_install_rrule_scan_limit()
+
+
+def _expand_lazily(expand: Callable[[], Iterable[date]]) -> Iterator[date]:
+    yield from expand()
+
+
+def scan_limited(expand: Callable[[], Iterable[date]]) -> Iterator[date]:
+    """Yield the occurrences of ``expand()``, raising ``RruleScanLimit``
+    when dateutil runs out of its CPU time budget (see
+    ``RRULE_SCAN_SECONDS``). ``expand()`` runs under the limit too."""
+    iterator = _expand_lazily(expand)
+    budget = RRULE_SCAN_SECONDS
+    while True:
+        start = _thread_time()
+        try:
+            value = _next_before(iterator, start + budget)
+        except StopIteration:
+            return
+        budget = min(RRULE_SCAN_SECONDS, budget - (_thread_time() - start) +
+                     RRULE_SCAN_PER_OCCURRENCE)
+        yield value
+
+
+def _scan_limited(expand: Callable[[], Iterable[date]], rules: Sequence[str]
+                  ) -> Iterator[date]:
+    """``scan_limited``, logging a warning and stopping instead of raising."""
+    try:
+        yield from scan_limited(expand)
+    except RruleScanLimit:
+        logger.warning("item/filter: recurrence rule %r used up its scan "
+                       "budget, stopping its expansion", rules)
 
 
 RRULE_PROBE_YEARS: int = 400  # Gregorian calendar repeats every 400 years
@@ -438,15 +537,18 @@ def visit_time_ranges(vobject_item: vobject.base.Component, child_name: str,
                     ";COUNT=" not in rrule.value.upper()):
                 infinite = True
                 break
+        rules = [rrule.value for rrule in child.contents.get("rrule", [])]
         if infinite:
-            for dtstart in child.getrruleset(addRDate=True):
+            for dtstart in _scan_limited(lambda: child.getrruleset(addRDate=True), rules):
                 if dtstart in ignore:
                     continue
                 if infinity_fn(date_to_datetime(dtstart)):
                     return (), True
                 break
+            else:
+                return (), False  # no occurrence, or out of time
         return _capped_iter(filter(lambda dtstart: dtstart not in ignore,
-                                   child.getrruleset(addRDate=True)),
+                                   _scan_limited(lambda: child.getrruleset(addRDate=True), rules)),
                             max_occurrences), False
 
     def get_children(components: Iterable[vobject.base.Component]) -> Iterator[

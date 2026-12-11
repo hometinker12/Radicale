@@ -657,7 +657,18 @@ def _expand(
         # that event should be included as it is still ongoing. If no
         # extra point is generated then it was a no-op.
         rstart = start - duration if duration and duration.total_seconds() > 0 else start
-        recurrences = rruleset.between(rstart, end, inc=True, count=max_occurrence)
+        recurrences: list = []
+        try:
+            # rruleset.between(rstart, end, inc=True), with the scan limited
+            for recurrence in radicale_filter.scan_limited(lambda: rruleset):
+                if recurrence > end:
+                    break
+                if recurrence >= rstart:
+                    recurrences.append(recurrence)
+        except radicale_filter.RruleScanLimit:
+            # keep the occurrences found so far instead of failing the REPORT
+            logger.warning("REPORT/expand: recurrence rule %r in %r used up its scan budget, stopping its expansion",
+                           [line.value for line in base_vevent.contents.get("rrule", [])], item.href)
         if max_occurrence and len(recurrences) >= max_occurrence:
             # this shouldn't be > and if it's == then assume a limit
             # was hit and ignore that maybe some would be filtered out
