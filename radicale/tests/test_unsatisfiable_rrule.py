@@ -348,3 +348,22 @@ def test_report_of_vtodo_without_dtstart_is_probed_from_due(caplog):
     caplog.set_level(logging.WARNING, logger="radicale")
     assert _starts(vobject.readOne(_VTODO_DUE_ONLY), "VTODO") == []
     assert "unsatisfiable recurrence rule" in caplog.text
+
+
+# --- the EXRULE lines of a component without RRULE are probed --------------
+
+@pytest.mark.usefixtures("short_budget")
+@pytest.mark.parametrize("exrule,message", [
+    ("FREQ=DAILY;BYMONTH=2;BYMONTHDAY=31", "never matches"),
+    # A part the probe cannot check: dateutil runs out of time.
+    ("FREQ=DAILY;BYSETPOS=2", "takes too long to expand"),
+    ("FREQ=YEARLY;BYMONTH=x", "Invalid recurrence rules"),
+    ("FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=28", None),
+])
+def test_put_of_exrule_without_rrule(exrule, message):
+    vobject_item = _event("RDATE:20250201T100000Z", "EXRULE:" + exrule)
+    if message is None:
+        _put(vobject_item)
+    else:
+        with pytest.raises(ValueError, match=message):
+            _put(vobject_item)
