@@ -53,6 +53,7 @@
 * Improve: the `PUT` check of `[server] max_vevent_rrule_occurrence` stops counting occurrences one past the limit
 * Fix: `PUT` also checks the later `RRULE` lines and the `EXRULE` lines for date parts that never match, not only the first `RRULE`
 * Fix: the check for recurrence rules that never match also covers a `VTODO` without `DTSTART`, whose rules start at `DUE`
+* Fix: the check for recurrence rules that never match ignores a `BYMONTH` value outside 1 to 12, as dateutil does, instead of failing with "bad month number"
 
 ## 3.9.2
 * Fix: [server] report an inactive SSL protocol before assigning version 0

@@ -59,6 +59,8 @@ def _visit(body, range_fn, infinity_fn):
     ("FREQ=MINUTELY;BYMONTHDAY=31;BYMONTH=2;COUNT=1", datetime.date(2025, 1, 1)),
     # The last ISO week of a year never falls in June.
     ("FREQ=YEARLY;BYWEEKNO=-1;BYMONTH=6", datetime.date(2025, 1, 1)),
+    # dateutil accepts a month outside 1..12 and never matches it.
+    ("FREQ=YEARLY;BYMONTH=0,13", datetime.date(2025, 1, 1)),
 ])
 def test_probe_rejects_unsatisfiable_rules(rrule, dtstart):
     assert not probe_rrule_satisfiable(rrule, dtstart)
@@ -80,6 +82,8 @@ def test_probe_rejects_unsatisfiable_rules(rrule, dtstart):
     ("FREQ=YEARLY;BYWEEKNO=-1;BYMONTH=12;BYMONTHDAY=28;BYDAY=FR", datetime.date(2025, 1, 1)),
     # A January 3 that is a Sunday is in the last ISO week of the year before.
     ("FREQ=YEARLY;BYWEEKNO=-1;BYMONTH=1;BYMONTHDAY=3", datetime.date(2025, 1, 1)),
+    # dateutil matches the months within 1..12, whatever their order.
+    ("FREQ=YEARLY;BYMONTH=13,1", datetime.date(2025, 1, 1)),
 ])
 def test_probe_accepts_satisfiable_rules(rrule, dtstart):
     assert probe_rrule_satisfiable(rrule, dtstart)
