@@ -175,6 +175,15 @@ def test_put_of_rule_that_scans_too_long_is_rejected(rrule):
         _put(_event(rrule))
 
 
+def test_put_count_stops_one_past_the_limit():
+    # The UNTIL estimate sees 10000 days, but BYHOUR and BYMINUTE make 14.4
+    # million occurrences.
+    with pytest.raises(ValueError, match=r": 10001 \(limit: 10000\)"):
+        _put(_event("RRULE:FREQ=DAILY;BYHOUR=" + ",".join(map(str, range(24))) +
+                    ";BYMINUTE=" + ",".join(map(str, range(60))) + ";UNTIL=20520519T000000Z",
+                    dtstart="20250101T000000Z"))
+
+
 @pytest.mark.usefixtures("short_budget")
 @pytest.mark.parametrize("rrule", [_LEAP_DAYS, _SETPOS])
 def test_rule_that_scans_too_long_stops_expanding(caplog, rrule):

@@ -32,7 +32,7 @@ import math
 import os
 import re
 from hashlib import sha256
-from itertools import chain
+from itertools import chain, islice
 from typing import (Any, Callable, List, MutableMapping, Optional, Sequence,
                     Tuple, Union)
 
@@ -334,7 +334,9 @@ def check_and_sanitize_items(
 
                 try:
                     if infinite is False:
-                        rrule_entries = len(list(radicale_filter.scan_limited(lambda: rruleset)))
+                        # stop counting one past the limit
+                        rrule_entries = len(list(islice(radicale_filter.scan_limited(lambda: rruleset),
+                                                        max_vevent_rrule_occurrence + 1 if max_vevent_rrule_occurrence > 0 else None)))
                     elif rruleset is not None:
                         # an infinite rule is not counted, but it must reach its first occurrence in time
                         next(radicale_filter.scan_limited(lambda: rruleset), None)
