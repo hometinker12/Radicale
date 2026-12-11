@@ -52,6 +52,7 @@
 * Fix: the expansion of recurrence rules stops when it runs out of a CPU time budget of about 2 s, which each occurrence found tops up by 0.2 ms (up to 2 s), also when `[server] max_vevent_rrule_occurrence` is `0` (`PUT` rejects the item, `REPORT` logs a warning)
 * Improve: the `PUT` check of `[server] max_vevent_rrule_occurrence` stops counting occurrences one past the limit
 * Fix: `PUT` also checks the later `RRULE` lines and the `EXRULE` lines for date parts that never match, not only the first `RRULE`
+* Fix: the check for recurrence rules that never match also covers a `VTODO` without `DTSTART`, whose rules start at `DUE`
 
 ## 3.9.2
 * Fix: [server] report an inactive SSL protocol before assigning version 0

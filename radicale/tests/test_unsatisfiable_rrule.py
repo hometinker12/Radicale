@@ -325,3 +325,22 @@ def test_unsatisfiable_rules_stops_probing_after_the_budget(probed):
     assert list(radicale_filter.unsatisfiable_rules(rules, datetime.date(2025, 1, 1))) == ["never"]
     # The second probe used up the 2 s budget.
     assert probed == ["a", "never"]
+
+
+# --- a VTODO without DTSTART starts at DUE ----------------------------------
+
+_VTODO_DUE_ONLY = _ics("BEGIN:VTODO\r\nUID:todo@example.com\r\n"
+                       "DTSTAMP:20250101T000000Z\r\nDUE:20250101T100000Z\r\n"
+                       "RRULE:FREQ=DAILY;BYMONTH=2;BYMONTHDAY=31;COUNT=1\r\n"
+                       "END:VTODO\r\n")
+
+
+def test_put_of_vtodo_without_dtstart_is_probed_from_due():
+    with pytest.raises(ValueError, match="has no occurrences"):
+        _put(vobject.readOne(_VTODO_DUE_ONLY))
+
+
+def test_report_of_vtodo_without_dtstart_is_probed_from_due(caplog):
+    caplog.set_level(logging.WARNING, logger="radicale")
+    assert _starts(vobject.readOne(_VTODO_DUE_ONLY), "VTODO") == []
+    assert "unsatisfiable recurrence rule" in caplog.text
