@@ -284,3 +284,44 @@ def test_scan_limit_skips_timezone_rules(monkeypatch):
         next(radicale_filter.scan_limited(expand))
     assert offsets == [datetime.timedelta(hours=2)]
     assert datetime.datetime(2031, 1, 1, tzinfo=tz).utcoffset() == datetime.timedelta(hours=1)
+
+
+# --- every RRULE and EXRULE line is probed ----------------------------------
+
+@pytest.mark.parametrize("line", [
+    "RRULE:FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=30;COUNT=1",
+    # An EXRULE that never matches excludes nothing, but dateutil scans it.
+    "EXRULE:FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=30",
+])
+def test_put_of_unsatisfiable_later_line_is_rejected(line):
+    with pytest.raises(ValueError, match="never matches"):
+        _put(_event("RRULE:FREQ=WEEKLY;COUNT=3", line))
+
+
+@pytest.mark.parametrize("line", [
+    "RRULE:FREQ=YEARLY;BYMONTH=x",
+    "RRULE:FREQ=YEARLY;BYWEEKNO=1;WKST=",
+])
+def test_put_of_malformed_later_line_is_left_to_vobject(line):
+    with pytest.raises(ValueError, match="Invalid recurrence rules"):
+        _put(_event("RRULE:FREQ=WEEKLY;COUNT=3", line))
+
+
+@pytest.fixture
+def probed(fake_clock, monkeypatch):
+    """Each probe takes 1.5 s and is recorded; "never" never matches."""
+    probed = []
+
+    def probe(rule, dtstart):
+        probed.append(rule)
+        fake_clock[0] += 1.5
+        return rule != "never"
+    monkeypatch.setattr(radicale_filter, "probe_rrule_satisfiable", probe)
+    return probed
+
+
+def test_unsatisfiable_rules_stops_probing_after_the_budget(probed):
+    rules = ["a", "never", "b"]
+    assert list(radicale_filter.unsatisfiable_rules(rules, datetime.date(2025, 1, 1))) == ["never"]
+    # The second probe used up the 2 s budget.
+    assert probed == ["a", "never"]
