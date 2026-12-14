@@ -1,6 +1,8 @@
 # Changelog
 
 ## 3.9.4.dev
+* Fix: `PUT` checks a component with `EXRULE` lines but no `RRULE`: it reports an `EXRULE` that cannot be parsed as invalid, and rejects the component when its rule set runs out of the work budget before it is fully expanded
+* Fix: the expansion of recurrence rules has a work budget, also when `[server] max_vevent_rrule_occurrence` is `0`. `PUT` rejects an item whose rules use up the budget, and `REPORT` and the free/busy view leave out the occurrences they do not reach. Such rules used to be scanned up to the year 9999. An item in the storage that runs out of the budget when it is loaded is treated as broken (see `[storage] skip_broken_item`)
 * Fix: [server] type = hypercorn: a response without a body (`HEAD`, `OPTIONS`, and the `201` and `204` of a create or an update) answers `500`. Hypercorn's WSGI wrapper sends the response head with the first chunk of the body, and Radicale returned no chunk at all for those responses
 * Adjust: contrib/systemd: harden default radicale.service unit
 
