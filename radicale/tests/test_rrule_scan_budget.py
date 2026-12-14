@@ -575,6 +575,44 @@ def test_scan_limit_skips_timezone_rules(monkeypatch):
     assert datetime.datetime(2031, 1, 1, tzinfo=tz).utcoffset() == datetime.timedelta(hours=1)
 
 
+@pytest.mark.usefixtures("short_budget")
+@pytest.mark.parametrize("lines", [
+    # dateutil scans this EXRULE toward the year 9999.
+    ("EXRULE:FREQ=DAILY;BYSETPOS=2",),
+    # The first RDATE comes at once, but the last one only after the EXRULE
+    # has been advanced through 6000 years of February 29ths.
+    ("RDATE:20250201T100000Z", "RDATE:80000201T100000Z",
+     "EXRULE:FREQ=DAILY;BYMONTH=2;BYMONTHDAY=29"),
+    # Each day of the EXRULE gives 1440 results up to the RDATE.
+    ("RDATE:20250201T100000Z",
+     "EXRULE:FREQ=DAILY;COUNT=10000;%s;%s" % (_ALL_HOURS, _ALL_MINUTES)),
+])
+def test_put_of_exrule_without_rrule_that_scans_too_much_is_rejected(caplog, lines):
+    caplog.set_level(logging.WARNING, logger="radicale")
+    with pytest.raises(ValueError, match="takes too long to expand"):
+        _put(_event(*lines))
+    assert "in VEVENT in object 'test@example.com' REJECTED, take too long to expand" in caplog.text
+
+
+@pytest.mark.usefixtures("short_budget")
+def test_put_of_exrule_without_rrule_within_the_budget_is_accepted():
+    _put(_event("RDATE:20250201T100000Z", "EXRULE:FREQ=WEEKLY;COUNT=3"))
+
+
+@pytest.mark.parametrize("exrule", ["EXRULE:FREQ=YEARLY;BYMONTH=x",
+                                    "EXRULE:FREQ=YEARLY;BYMONTHDAY="])
+def test_put_of_malformed_exrule_without_rrule_is_reported_by_vobject(exrule):
+    with pytest.raises(ValueError, match="Invalid recurrence rules"):
+        _put(_event(exrule))
+
+
+def test_put_of_exrule_in_vtodo_without_start_is_accepted():
+    # vobject has no rule set for a VTODO without DTSTART or DUE.
+    _put(vobject.readOne(_ics(
+        "BEGIN:VTODO\r\nUID:todo@example.com\r\nDTSTAMP:20250101T000000Z\r\n"
+        "EXRULE:FREQ=DAILY;BYSETPOS=2\r\nEND:VTODO\r\n")))
+
+
 _REQUEST_EVENT = (
     "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:test\r\nBEGIN:VEVENT\r\nUID:test@example.com\r\n"
     "DTSTAMP:20250101T000000Z\r\nDTSTART:20250101T100000Z\r\nDTEND:20250101T110000Z\r\n"
