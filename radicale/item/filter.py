@@ -24,12 +24,14 @@ import calendar
 import logging
 import math
 import sys
+import threading
 import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta, timezone
 from itertools import chain
-from typing import (Callable, Iterable, Iterator, List, Optional, Sequence,
-                    Tuple, Union)
+from typing import (Any, Callable, Iterable, Iterator, List, Optional,
+                    Sequence, Tuple, Union)
 
+import dateutil.rrule
 import vobject
 
 from radicale import item, xmlutils
@@ -108,6 +110,357 @@ def _capped_iter(iterable: Iterable[date], limit: int) -> Iterator[date]:
                 "enumeration of recurrence rule", limit)
             return
         yield value
+
+
+# Work budget for expanding a set of recurrence rules: dateutil checks COUNT
+# and UNTIL only on a match, so a rule that rarely or never matches is
+# otherwise scanned up to the year 9999. Scanning uses the budget up, and
+# each occurrence found tops it up by RRULE_SCAN_WORK_PER_OCCURRENCE (up to
+# the full budget). One unit is about one scanned day of a FREQ=DAILY rule,
+# see _scan_work(). Work is counted, not timed, so that the result does not
+# depend on the speed of the machine.
+RRULE_SCAN_WORK: int = 400 * 366
+RRULE_SCAN_WORK_PER_OCCURRENCE: int = 366
+
+_NO_OCCURRENCE: Any = object()
+
+
+class RruleScanLimit(ValueError):
+
+    def __init__(self) -> None:
+        super().__init__("Recurrence rule takes too much work to expand")
+
+
+class _Scan:
+    """The work that one limited expansion has left."""
+
+    left: int
+
+    def __init__(self, left: int) -> None:
+        self.left = left
+
+
+class _ScanThread(threading.local):
+    """The limited expansion whose rule iterators this thread is creating."""
+
+    scan: Optional[_Scan] = None
+
+
+_rrule_scan = _ScanThread()
+
+
+def _most_days(rule: Any) -> int:
+    """Return the most days of a period that the BYxxx lists of ``rule``, a
+    ``dateutil.rrule.rrule`` of FREQ=DAILY or coarser, can leave.
+    """
+    days = (366, 31, 7, 1)[rule._freq]
+    # Only a year has more than one month to look at.
+    named = 1
+    if rule._freq == dateutil.rrule.YEARLY:
+        named = len(rule._bymonth or ())
+    months = named or 12
+    most = [days, 31 * months]
+    monthdays = len(rule._bymonthday or ()) + len(rule._bynmonthday or ())
+    if monthdays:
+        most.append(monthdays * months)
+    if rule._byweekday:
+        most.append(len(rule._byweekday) * min(5 * months, (days + 6) // 7))
+    if rule._bynweekday:
+        # dateutil looks for them in each BYMONTH month, or else in the year.
+        most.append(len(rule._bynweekday) * (named or 1))
+    if rule._byyearday:
+        most.append(len(rule._byyearday))
+    if rule._byweekno:
+        most.append(7 * len(rule._byweekno) + 7)
+    if rule._byeaster:
+        most.append(len(rule._byeaster))
+    return min(most)
+
+
+def _existing(values: Iterable[int], top: int) -> int:
+    """Return how many of ``values`` are hours, minutes or seconds that
+    exist, which are those below ``top``.
+    """
+    return sum(1 for value in values if 0 <= value < top)
+
+
+def _scan_work(rule: Any) -> Tuple[int, int, int, int]:
+    """Estimate the work of dateutil for ``rule``, a ``dateutil.rrule.rrule``.
+
+    Return the units of one scanned period and, for FREQ=MINUTELY and
+    SECONDLY only, what the days that the scan moves on cost on top of
+    them: a number of units, the number of days that they are for, and
+    the days to charge before the first period.
+
+    The estimates follow what ``rrule._iter`` does per period. They are meant
+    to be too high where dateutil does much work per period, so that no rule
+    scans much longer per unit than a plain FREQ=DAILY rule;
+    test_rrule_scan_budget.py checks that with random rules.
+    """
+    freq = rule._freq
+    # dateutil takes any integer: zero repeats the period, and a negative
+    # one scans backward (see below).
+    interval = max(rule._interval, 1)
+    # Each scanned day is looked up in every BYxxx list of days: 64 lookups
+    # are about one unit.
+    lookups = (len(rule._bymonth or ()) + len(rule._bymonthday or ()) +
+               len(rule._bynmonthday or ()) + len(rule._byweekday or ()) +
+               2 * len(rule._byyearday or ()))
+    # BYWEEKNO is worked out for each year that the scan enters, which can
+    # be every period of a year, or every day for a finer frequency. BYDAY
+    # with a number, which dateutil keeps for YEARLY and MONTHLY only, is
+    # worked out for each month.
+    periods = (1, 12, 52, 365, 365, 365, 365)[freq]
+    weeks = 4 * len(rule._byweekno or ()) * min(interval, periods) // periods
+    numbered = len(rule._bynweekday or ())
+    # Each BYSETPOS position goes through the days of the period, and
+    # through the results of the positions before it.
+    positions = len(rule._bysetpos or ())
+    # BYEASTER, which dateutil keeps with its duplicates, is marked again
+    # for each month that the scan enters: a period at most.
+    work = weeks + 2 * positions + len(rule._byeaster or ()) // 32
+    # Without BYSETPOS, a day that the lists leave gives a result at each
+    # time of the day (BYHOUR, BYMINUTE and BYSECOND), also where no
+    # occurrence tops the budget up for it: before DTSTART, and where an
+    # EXRULE takes it. The first result is part of the period.
+    if freq < dateutil.rrule.HOURLY and not positions:
+        work += _most_days(rule) * len(rule._timeset) - 1
+    if freq == dateutil.rrule.YEARLY:
+        return (work + 24 + 366 * lookups // 64 + 2 * positions +
+                numbered * (len(rule._bymonth or ()) or 1)), 0, 1, 1
+    if freq == dateutil.rrule.MONTHLY:
+        return work + 4 + 31 * lookups // 64 + numbered, 0, 1, 1
+    # From WEEKLY on, a period in another month is reached month by month,
+    # and a jump to the next entry of a list can take that many periods.
+    if freq == dateutil.rrule.WEEKLY:
+        return work + 2 + 7 * lookups // 64 + interval * 7 // 30, 0, 1, 1
+    work += 1 + lookups // 64
+    if freq == dateutil.rrule.DAILY:
+        return work + interval // 30, 0, 1, 1
+    # For the finer frequencies, dateutil keeps hours, minutes and seconds
+    # that do not exist. They are never reached, but every search of a list
+    # goes through them.
+    hours = rule._byhour or ()
+    minutes = rule._byminute or ()
+    seconds = rule._bysecond or ()
+    if freq == dateutil.rrule.HOURLY:
+        # The times of the hour are built at every period, and the next
+        # hour of BYHOUR is looked for in steps of INTERVAL.
+        return (work + 2 + len(minutes) * len(seconds) +
+                24 * len(hours) // (max(_existing(hours, 24), 1) * 64) +
+                interval * (24 if hours else 1) // (30 * 24)), 0, 1, 1
+    # MINUTELY and SECONDLY step through the times that BYHOUR and BYMINUTE
+    # exclude, at most a day of them for each day, within one period or
+    # spread over the periods of the day. With a list for their own unit
+    # (``own``) they jump to its next entry instead, which walks up to 60
+    # steps.
+    if freq == dateutil.rrule.MINUTELY:
+        day, own = 24 * 60, minutes
+        work += len(seconds)
+        excluded = 24 - _existing(hours, 24) if hours else 0
+        searched = len(hours)
+    else:
+        day, own = 24 * 60 * 60, seconds
+        excluded = 24 * 60 - ((_existing(hours, 24) if hours else 24) *
+                              (_existing(minutes, 60) if minutes else 60))
+        searched = len(hours) + len(minutes)
+    work += interval * (60 if own else 1) // (30 * day)
+    # Each step searches the lists that are given: four plain steps are
+    # about one unit, and so are 64 entries.
+    step = searched // 64
+    if own:
+        entries = _existing(own, 60)
+        step += 60 * len(own) // (max(entries, 1) * 64)
+        work, day_work, days = work + step + 6, excluded * entries * (step + 4), 1
+    else:
+        work += step + 2
+        day_work, days = excluded * 60 * (4 * step + 1), interval * 4
+    if rule._interval < 0:
+        # Backward, the scan does not leave a day that the lists exclude:
+        # every period takes the steps of a day.
+        return work + day_work // days, 0, 1, 1
+    # The steps of a period go on until they reach an allowed time, at the
+    # latest when the times of the day repeat, or leave the calendar: the
+    # days of that jump are charged in advance, as nothing may come after
+    # it.
+    jump = min(interval // math.gcd(interval, day),
+               (date.max.year - rule._dtstart.year + 1) * 366)
+    return work, day_work, days, jump
+
+
+def _install_rrule_scan_limit() -> bool:
+    """Make dateutil charge the scans of a limited expansion to its budget.
+
+    dateutil has no hook for a limit. Its ``rrule._iter`` creates one
+    ``_iterinfo`` per iteration of a rule and calls one of the day set
+    methods of it per scanned period, so an ``_iterinfo`` that is created
+    during a limited expansion charges that expansion at each call. Any
+    other one is the unchanged class of dateutil.
+
+    Return whether dateutil is as expected, and the limit in place.
+    """
+    plain: Any = getattr(dateutil.rrule, "_iterinfo", None)
+    base: Any = getattr(dateutil.rrule, "rrulebase", None)
+    try:
+        for name in ("ydayset", "mdayset", "wdayset", "ddayset"):
+            getattr(plain, name)
+        getattr(base, "_invalidate_cache")
+        for freq in ("YEARLY", "SECONDLY"):
+            _scan_work(dateutil.rrule.rrulestr("FREQ=%s;COUNT=1" % freq))
+    except Exception as e:
+        logger.warning("item/filter: python-dateutil internals changed, "
+                       "recurrence rule scans are not limited: %s", e)
+        return False
+
+    def charged(name: str) -> Callable[..., Any]:
+        original = getattr(plain, name)
+
+        def dayset(self: Any, year: int, month: int, day: int) -> Any:
+            scan = self._scan
+            scan.left = left = scan.left - self._work
+            if left < 0:
+                raise RruleScanLimit()
+            return original(self, year, month, day)
+        return dayset
+
+    ddayset = plain.ddayset
+
+    def charged_by_day(self: Any, year: int, month: int, day: int) -> Any:
+        scan = self._scan
+        left = scan.left - self._work
+        if self._date != (year, month, day):
+            # With a large INTERVAL, a period can be days after the last
+            # one, and is reached month by month.
+            ordinal = date(year, month, day).toordinal()
+            days = ordinal - (self._ordinal or ordinal - self._jump)
+            left -= self._day_work * days // self._days + days // 30
+            self._date = (year, month, day)
+            self._ordinal = ordinal
+        scan.left = left
+        if left < 0:
+            raise RruleScanLimit()
+        return ddayset(self, year, month, day)
+
+    class LimitedIterinfo(plain):
+
+        def __init__(self, rule: Any, scan: _Scan, work: int) -> None:
+            super().__init__(rule)
+            self._scan = scan
+            self._work = work
+
+        ydayset = charged("ydayset")
+        mdayset = charged("mdayset")
+        wdayset = charged("wdayset")
+        ddayset = charged("ddayset")
+
+    class LimitedByDayIterinfo(LimitedIterinfo):
+
+        def __init__(self, rule: Any, scan: _Scan, work: int,
+                     day_work: int, days: int, jump: int) -> None:
+            super().__init__(rule, scan, work)
+            self._day_work = day_work
+            self._days = days
+            self._jump = jump
+            self._date: Optional[Tuple[int, int, int]] = None
+            self._ordinal: Optional[int] = None
+
+        ddayset = charged_by_day
+
+    def iterinfo(rule: Any) -> Any:
+        scan = _rrule_scan.scan
+        if scan is None:
+            return plain(rule)
+        work, day_work, days, jump = _scan_work(rule)
+        if day_work:
+            return LimitedByDayIterinfo(rule, scan, work, day_work, days,
+                                        jump)
+        return LimitedIterinfo(rule, scan, work)
+
+    original_invalidate_cache = base._invalidate_cache
+
+    # dateutil.tz fills the cache of a VTIMEZONE rule under a lock from one
+    # generator, which every later lookup of that TZID shares: an expansion
+    # that happens to start it must not be charged for it, nor stop it.
+    def invalidate_cache(self: Any) -> None:
+        original_invalidate_cache(self)
+        if getattr(self, "_cache_gen", None) is not None:
+            self._cache_gen = _without_scan_limit(self._cache_gen)
+
+    setattr(dateutil.rrule, "_iterinfo", iterinfo)
+    setattr(base, "_invalidate_cache", invalidate_cache)
+    return True
+
+
+def _without_scan_limit(iterator: Iterator[date]) -> Iterator[date]:
+    """Yield from ``iterator``, which no limited expansion is charged for."""
+    while True:
+        outer = _rrule_scan.scan
+        _rrule_scan.scan = None
+        try:
+            value = next(iterator)
+        except StopIteration:
+            return
+        finally:
+            _rrule_scan.scan = outer
+        yield value
+
+
+RRULE_SCAN_LIMITED: bool = _install_rrule_scan_limit()
+
+
+def scan_limited(expand: Callable[[], Iterable[date]]) -> Iterator[date]:
+    """Yield the occurrences of ``expand()`` within the work budget.
+
+    Raise ``RruleScanLimit`` when dateutil runs out of the budget (see
+    ``RRULE_SCAN_WORK``). ``expand()`` runs under the limit too, with a
+    budget of its own: vobject scans to the first occurrence of each RRULE
+    while it builds a rule set (``getrruleset(addRDate=True)``), which the
+    expansion then scans again.
+
+    The limit holds for the rule iterators that dateutil creates in
+    ``expand()`` and up to the first occurrence, which are those of every
+    rule of a rule set: ``expand()`` must return rules or a rule set, not an
+    iterator that has already started.
+    """
+    work = RRULE_SCAN_WORK
+    per_occurrence = RRULE_SCAN_WORK_PER_OCCURRENCE
+    scan = _Scan(work)
+    outer = _rrule_scan.scan
+    _rrule_scan.scan = scan
+    try:
+        iterable = expand()
+        scan.left = work
+        iterator = iter(iterable)
+        value = next(iterator, _NO_OCCURRENCE)
+    finally:
+        _rrule_scan.scan = outer
+    if value is _NO_OCCURRENCE:
+        return
+    scan.left = min(work, scan.left + per_occurrence)
+    yield value
+    for value in iterator:
+        left = scan.left + per_occurrence
+        scan.left = work if left > work else left
+        yield value
+
+
+def recurrence_rule_lines(component: vobject.base.Component) -> List[str]:
+    """Return the values of the RRULE and EXRULE lines of ``component``.
+
+    vobject merges them into one rule set.
+    """
+    return [line.value for line in (component.contents.get("rrule", []) +
+                                    component.contents.get("exrule", []))]
+
+
+def _scan_limited(expand: Callable[[], Iterable[date]], rules: Sequence[str]
+                  ) -> Iterator[date]:
+    """Like ``scan_limited``, but log a warning and stop instead of raising."""
+    try:
+        yield from scan_limited(expand)
+    except RruleScanLimit:
+        logger.warning("item/filter: recurrence rules %r used up their scan "
+                       "budget, stopping their expansion", rules)
 
 
 RRULE_PROBE_YEARS: int = 400  # Gregorian calendar repeats every 400 years
@@ -432,15 +785,18 @@ def visit_time_ranges(vobject_item: vobject.base.Component, child_name: str,
                     ";COUNT=" not in rrule.value.upper()):
                 infinite = True
                 break
+        rules = recurrence_rule_lines(child)
         if infinite:
-            for dtstart in child.getrruleset(addRDate=True):
+            for dtstart in _scan_limited(lambda: child.getrruleset(addRDate=True), rules):
                 if dtstart in ignore:
                     continue
                 if infinity_fn(date_to_datetime(dtstart)):
                     return (), True
                 break
+            else:
+                return (), False  # No occurrence, or out of scan budget
         return _capped_iter(filter(lambda dtstart: dtstart not in ignore,
-                                   child.getrruleset(addRDate=True)),
+                                   _scan_limited(lambda: child.getrruleset(addRDate=True), rules)),
                             max_occurrences), False
 
     def get_children(components: Iterable[vobject.base.Component]) -> Iterator[

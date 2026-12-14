@@ -269,7 +269,8 @@ def check_and_sanitize_items(
                     rrule = vobject.icalendar.rrule.rrulestr(component.rrule.value, ignoretz=ignoretz)
                 # early check for unsatisfiable date-level parts (e.g. FREQ=DAILY;BYMONTH=2;BYMONTHDAY=31;COUNT=1) to avoid DoS:
                 # such a rule never yields an occurrence, so neither the COUNT nor the UNTIL heuristic below applies, and
-                # the "last resort" check below (len(list(rruleset))) would enumerate toward the far future without end
+                # the "last resort" check below (len(list(rruleset))) would scan toward the far future until it runs out of
+                # its scan budget
                 if hasattr(component, "dtstart"):
                     _dtstart_probe = component.dtstart.value
                     if isinstance(_dtstart_probe, datetime.datetime):
@@ -332,8 +333,18 @@ def check_and_sanitize_items(
                         ";COUNT=" not in component.rrule.value):
                     infinite = True
 
+                try:
+                    if infinite is False:
+                        rrule_entries = len(list(radicale_filter.scan_limited(lambda: rruleset)))
+                    elif rruleset is not None:  # vobject has no rule set without DTSTART or DUE
+                        # an infinite rule is not counted, but it must reach its first occurrence within the scan budget
+                        next(radicale_filter.scan_limited(lambda: rruleset), None)
+                except radicale_filter.RruleScanLimit as e:
+                    logger.error("Recurrence rules %r in %s in object %r REJECTED, take too long to expand",
+                                 radicale_filter.recurrence_rule_lines(component), component.name, component_uid)
+                    raise ValueError("Recurrence rule in %s in object %r takes too long to expand"
+                                     % (component.name, component_uid)) from e
                 if infinite is False:
-                    rrule_entries = len(list(rruleset))
                     if max_vevent_rrule_occurrence > 0 and rrule_entries > max_vevent_rrule_occurrence:
                         logger.warning("Recurrence rule %r entries in %s in object %r: %d (calculated/REJECTED/limit: %d)", component.rrule.value, component.name, component_uid, rrule_entries, max_vevent_rrule_occurrence)
                         raise ValueError("Too many recurrence rule entries in %s in object %r: %d (limit: %d)"

@@ -62,7 +62,7 @@ Permission letters are the docstring of `radicale/rights/__init__.py`. Helpers `
 
 See [data-model.md](data-model.md). `storage/multifilesystem/` splits the backend into mixins: `base`, `cache`, `create_collection`, `delete`, `discover`, `get`, `history`, `lock`, `meta`, `move`, `sync`, `upload`, `verify`.
 
-`item/filter.py` simplifies CalDAV `REPORT` filters before the storage scans members. `get_filtered` on `BaseCollection` is the default scan. It drops members outside the time range and can mark a filter as already matched.
+`item/filter.py` simplifies CalDAV `REPORT` filters before the storage scans members. `get_filtered` on `BaseCollection` is the default scan. It drops members outside the time range and can mark a filter as already matched. Importing the module replaces `dateutil.rrule._iterinfo` and wraps `rrulebase._invalidate_cache`: dateutil has no limit for a rule that rarely or never matches, and `scan_limited()` gives each expansion of a rule set a work budget this way. `RRULE_SCAN_LIMITED` is false when dateutil is not as expected and the limit is not in place.
 
 ## `radicale/sharing/`
 

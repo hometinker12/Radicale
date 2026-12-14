@@ -962,6 +962,35 @@ setting limits the lookup to prevent potential denial of service
 attacks on large time frames. If the limit is reached, an HTTP error
 is thrown instead of accepting the item.
 
+Independently of this setting, also when it is `0`, each expansion of
+recurrence rules has a work budget, so that a rule that rarely or never
+matches is not scanned up to the year 9999. `PUT` expands a rule with
+`COUNT` or `UNTIL` in full, and looks for the first occurrence of a rule
+without an end: it rejects the item if the budget runs out. A request
+that expands the rules (`REPORT`, the free/busy view) logs a warning
+when it runs out, and leaves out the remaining occurrences.
+
+The budget counts scanned periods, not time, so it does not depend on
+the speed of the server. It allows about 400 years of days of a
+`FREQ=DAILY` rule without an occurrence. Each occurrence found gives a
+year of them back, but the budget never grows beyond those 400 years.
+
+A finite rule that scans many periods per occurrence can be rejected
+below the limit above, e.g. `FREQ=DAILY;BYMONTH=2;BYMONTHDAY=29` from
+about `COUNT=130`, while `FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=29` is not
+affected. `FREQ=MINUTELY` and `FREQ=SECONDLY` rules with `BYHOUR` or
+`BYMINUTE` use up more of the budget, and so does a rule that lists
+many times of day (`BYHOUR`, `BYMINUTE`, `BYSECOND`): a `FREQ=YEARLY`
+rule with more than about 400 times on every day of the year is
+rejected. Without an end, such a rule passes `PUT` when its first
+occurrence is within the budget, and its occurrences end where the
+budget is used up: after about 8 years for a weekly event written as
+`FREQ=MINUTELY;BYDAY=MO;BYHOUR=9;BYMINUTE=0`.
+
+The budget does not apply to the rules of a time zone. An item in the
+storage that runs out of budget when it is loaded is treated as broken
+(see `[storage] skip_broken_item`).
+
 Default: `10000`
 
 ##### timeout
